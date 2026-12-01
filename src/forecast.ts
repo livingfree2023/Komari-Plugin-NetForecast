@@ -1,4 +1,4 @@
-import { BillingCycle, NodeCoreConfig, NodeForecastData, ThresholdMode, TrafficRecord } from "./types";
+import { BillingCycle, NodeCoreConfig, NodeForecastData, ThresholdMode, TrafficRecord, UsageCalibration } from "./types";
 
 export function getDaysInMonth(year: number, month: number): number {
   return new Date(year, month + 1, 0).getDate();
@@ -250,6 +250,37 @@ function indexDailyHistory(history: TrafficRecord[], startDate: string, endDate:
   return byDate;
 }
 
+function activeUsageCalibration(calibration: UsageCalibration | undefined, cycle: BillingCycle, mode: ThresholdMode, now: Date, tzOffsetHours: number) {
+  if (!calibration || calibration.cycle_start !== cycle.cycleStart || calibration.cycle_end !== cycle.cycleEnd ||
+      calibration.mode !== mode || calibration.timezone_offset !== tzOffsetHours) return undefined;
+
+  const { applied_at, used_bytes, day_in_bytes, day_out_bytes, baseline_in_bytes, baseline_out_bytes } = calibration;
+  if (![applied_at, used_bytes, day_in_bytes, day_out_bytes, baseline_in_bytes, baseline_out_bytes].every(value => Number.isSafeInteger(value) && value >= 0) ||
+      applied_at < cycle.cycleStartDate.getTime() || applied_at >= cycle.cycleEndDate.getTime() || applied_at > now.getTime() ||
+      calibration.date !== getTzDateParts(new Date(applied_at), tzOffsetHours).dateStr) return undefined;
+  return calibration;
+}
+
+function createCalibrationMeter(calibration?: UsageCalibration) {
+  if (!calibration) return undefined;
+
+  const { date, mode, used_bytes, baseline_in_bytes, baseline_out_bytes, day_in_bytes, day_out_bytes } = calibration;
+  const modeledBaseline = computeBillableAmount(baseline_in_bytes, baseline_out_bytes, mode);
+  let subsequentIn = 0;
+  let subsequentOut = 0;
+  return {
+    add(day: string, inBytes: number, outBytes: number) {
+      if (day < date) return;
+      subsequentIn += Math.max(0, inBytes - (day === date ? day_in_bytes : 0));
+      subsequentOut += Math.max(0, outBytes - (day === date ? day_out_bytes : 0));
+    },
+    billable(extraIn = 0, extraOut = 0) {
+      const modeled = computeBillableAmount(baseline_in_bytes + subsequentIn + extraIn, baseline_out_bytes + subsequentOut + extraOut, mode);
+      return used_bytes + (modeled - modeledBaseline);
+    },
+  };
+}
+
 /**
  * 计算单个节点的流量预测与预警信息（严格采用真实数据）
  */
@@ -259,7 +290,8 @@ export function calculateNodeForecast(
   warningThresholdPercent: number = 90,
   now: Date = new Date(),
   tzOffsetHours: number = 8,
-  defaultResetDay: number = 1
+  defaultResetDay: number = 1,
+  calibration?: UsageCalibration
 ): NodeForecastData {
   // 从核心节点的 expired_at 提取账单重置日（若未设置则按自然月 1 号）
   const extracted = extractResetDayFromExpiredAt(node.expired_at, Number(node.traffic_reset_day) || defaultResetDay, tzOffsetHours);
@@ -269,19 +301,24 @@ export function calculateNodeForecast(
   const dailyHistory = indexDailyHistory(history, "", today);
 
   const mode = (node.traffic_limit_type || "sum") as ThresholdMode;
+  const activeCalibration = activeUsageCalibration(calibration, cycle, mode, now, tzOffsetHours);
+  const meter = createCalibrationMeter(activeCalibration);
 
   // 1. 每日记录已按统计时区切日，并包含可用的实时采样增量。
   let cumulativeIn = 0;
   let cumulativeOut = 0;
   for (const record of dailyHistory.values()) {
     if (record.date >= cycle.cycleStart) {
-      cumulativeIn += record.in_bytes || 0;
-      cumulativeOut += record.out_bytes || 0;
+      const inBytes = record.in_bytes || 0;
+      const outBytes = record.out_bytes || 0;
+      cumulativeIn += inBytes;
+      cumulativeOut += outBytes;
+      if (meter) meter.add(record.date, inBytes, outBytes);
     }
   }
 
   const cumulativePhysicalTotal = cumulativeIn + cumulativeOut;
-  const cumulativeBillable = computeBillableAmount(cumulativeIn, cumulativeOut, mode);
+  const cumulativeBillable = meter ? meter.billable() : computeBillableAmount(cumulativeIn, cumulativeOut, mode);
 
   let dailyAvgIn = 0;
   let dailyAvgOut = 0;
@@ -314,13 +351,13 @@ export function calculateNodeForecast(
   }
 
   const dailyAvgTotal = dailyAvgIn + dailyAvgOut;
-  const dailyAvgBillable = computeBillableAmount(dailyAvgIn, dailyAvgOut, mode);
+  const dailyAvgBillable = meter ? meter.billable(dailyAvgIn, dailyAvgOut) - cumulativeBillable : computeBillableAmount(dailyAvgIn, dailyAvgOut, mode);
 
   // 3. 周期末预测到达量
   const projectedIn = cumulativeIn + dailyAvgIn * cycle.daysRemaining;
   const projectedOut = cumulativeOut + dailyAvgOut * cycle.daysRemaining;
   const projectedPhysicalTotal = cumulativePhysicalTotal + dailyAvgTotal * cycle.daysRemaining;
-  const projectedBillable = computeBillableAmount(projectedIn, projectedOut, mode);
+  const projectedBillable = meter ? meter.billable(dailyAvgIn * cycle.daysRemaining, dailyAvgOut * cycle.daysRemaining) : computeBillableAmount(projectedIn, projectedOut, mode);
 
   // 4. 配额与状态评估
   const rawQuota = Number(node.traffic_limit) || 0;
@@ -341,14 +378,21 @@ export function calculateNodeForecast(
     if (cumulativeBillable >= rawQuota) {
       status = "CRITICAL";
       daysUntilExhaustion = 0;
-      exhaustionDate = now.toISOString().split("T")[0];
+      exhaustionDate = today;
       warningMessage = `已超出流量限额 (${formatBytes(cumulativeBillable)} / ${formatBytes(rawQuota)})，超额 ${formatBytes(cumulativeBillable - rawQuota)}！`;
     } else if (projectedBillable >= rawQuota) {
       status = "CRITICAL";
       const remainingQuota = rawQuota - cumulativeBillable;
-      daysUntilExhaustion = dailyAvgBillable > 0 ? Math.max(1, Math.floor(remainingQuota / dailyAvgBillable)) : 999;
+      if (meter) {
+        daysUntilExhaustion = 1;
+        while (daysUntilExhaustion < cycle.daysRemaining && meter.billable(dailyAvgIn * daysUntilExhaustion, dailyAvgOut * daysUntilExhaustion) < rawQuota) {
+          daysUntilExhaustion++;
+        }
+      } else {
+        daysUntilExhaustion = dailyAvgBillable > 0 ? Math.max(1, Math.floor(remainingQuota / dailyAvgBillable)) : 999;
+      }
       const exDateObj = new Date(now.getTime() + daysUntilExhaustion * 24 * 60 * 60 * 1000);
-      exhaustionDate = exDateObj.toISOString().split("T")[0];
+      exhaustionDate = getTzDateParts(exDateObj, tzOffsetHours).dateStr;
       const overage = projectedBillable - rawQuota;
       warningMessage = `预计将在 ${daysUntilExhaustion} 天后（${exhaustionDate}）耗尽限额（按 ${modeBadge} 计费），重置日前预计超标 ${formatBytes(overage)}！`;
     } else if (usageRatio >= warningThresholdPercent / 100) {
@@ -361,7 +405,7 @@ export function calculateNodeForecast(
   }
 
   // 5. 构建账单周期时间序列与预测序列 (以 [cycleStart, cycleEnd] 为严格左右边界)
-  const chartSeries = buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, cumulativeBillable, cumulativeIn, cumulativeOut, now, tzOffsetHours);
+  const chartSeries = buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, cumulativeBillable, cumulativeIn, cumulativeOut, now, tzOffsetHours, activeCalibration);
 
   return {
     node_id: node.uuid,
@@ -378,6 +422,14 @@ export function calculateNodeForecast(
     traffic_reset_day: resetDay,
     reset_day_desc: extracted.desc,
     cycle,
+    ...(activeCalibration && {
+      calibration: {
+        used_bytes: activeCalibration.used_bytes,
+        applied_at: activeCalibration.applied_at,
+        cycle_start: activeCalibration.cycle_start,
+        cycle_end: activeCalibration.cycle_end,
+      },
+    }),
     cumulative: {
       in_bytes: cumulativeIn,
       out_bytes: cumulativeOut,
@@ -432,11 +484,14 @@ export function buildCycleSeries(
   cumulativeIn: number = 0,
   cumulativeOut: number = 0,
   now: Date = new Date(),
-  tzOffsetHours: number = 8
+  tzOffsetHours: number = 8,
+  calibration?: UsageCalibration
 ): TrafficRecord[] {
   const todayStr = getTzDateParts(now, tzOffsetHours).dateStr;
   const cycleStartStr = getTzDateParts(cycle.cycleStartDate, tzOffsetHours).dateStr;
   const historyMap = indexDailyHistory(history, cycleStartStr, todayStr);
+  const activeCalibration = activeUsageCalibration(calibration, cycle, mode, now, tzOffsetHours);
+  const meter = createCalibrationMeter(activeCalibration);
   let totalHistIn = 0;
   let totalHistOut = 0;
 
@@ -447,7 +502,7 @@ export function buildCycleSeries(
 
   const totalHistBillable = computeBillableAmount(totalHistIn, totalHistOut, mode);
   // 若调用者另有已确认的账期累计，将其与可见日期记录的差额作为折线底数。
-  const startOffset = (currentCycleBillable > totalHistBillable) ? (currentCycleBillable - totalHistBillable) : 0;
+  const startOffset = !meter && currentCycleBillable > totalHistBillable ? currentCycleBillable - totalHistBillable : 0;
 
   const points: TrafficRecord[] = [];
   const cycleStartMs = cycle.cycleStartDate.getTime();
@@ -472,70 +527,45 @@ export function buildCycleSeries(
 
     const rec = historyMap.get(dateStr);
 
-    if (isPast) {
-      if (rec && ((rec.in_bytes || 0) + (rec.out_bytes || 0) > 0)) {
-        runningIn += (rec.in_bytes || 0);
-        runningOut += (rec.out_bytes || 0);
-        const cumBillable = startOffset + computeBillableAmount(runningIn, runningOut, mode);
-        lastValidCumBillable = cumBillable;
-        points.push({
-          date: dateStr,
-          timestamp: pointUtcMs,
-          has_data: true,
-          in_bytes: rec.in_bytes || 0,
-          out_bytes: rec.out_bytes || 0,
-          total_bytes: (rec.in_bytes || 0) + (rec.out_bytes || 0),
-          cumulative_bytes: startOffset + runningIn + runningOut,
-          cumulative_billable: cumBillable,
-          is_today: false,
-          is_forecast: false,
-        });
-      } else {
-        // 过去无打点数据（如冷启动安装前或周期更早）：不画 0 贴地折线，cumulative_billable 为 null
-        points.push({
-          date: dateStr,
-          timestamp: pointUtcMs,
-          has_data: false,
-          in_bytes: 0,
-          out_bytes: 0,
-          total_bytes: 0,
-          cumulative_bytes: 0,
-          cumulative_billable: null,
-          is_today: false,
-          is_forecast: false,
-        });
-      }
-    } else if (isToday) {
+    if (isPast || isToday) {
       const inB = rec ? (rec.in_bytes || 0) : 0;
       const outB = rec ? (rec.out_bytes || 0) : 0;
-      runningIn += inB;
-      runningOut += outB;
-
-      // 今日点：平滑对齐，若有 startOffset 则精确对齐 currentCycleBillable；若无则自然累加，单调递增，杜绝暴跌
-      let todayCumBillable = startOffset + computeBillableAmount(runningIn, runningOut, mode);
-      if (currentCycleBillable > 0 && currentCycleBillable >= lastValidCumBillable) {
-        todayCumBillable = Math.max(currentCycleBillable, todayCumBillable);
+      const hasData = isToday || inB + outB > 0;
+      if (hasData) {
+        runningIn += inB;
+        runningOut += outB;
+        if (meter) meter.add(dateStr, inB, outB);
       }
-      lastValidCumBillable = todayCumBillable;
+
+      let pointBillable: number | null = null;
+      if (activeCalibration && meter) {
+        if (dateStr >= activeCalibration.date && (hasData || dateStr === activeCalibration.date)) pointBillable = meter.billable();
+      } else if (hasData) {
+        pointBillable = startOffset + computeBillableAmount(runningIn, runningOut, mode);
+        if (isToday && currentCycleBillable > 0 && currentCycleBillable >= lastValidCumBillable) {
+          pointBillable = Math.max(currentCycleBillable, pointBillable);
+        }
+      }
+      if (pointBillable !== null) lastValidCumBillable = pointBillable;
 
       points.push({
         date: dateStr,
         timestamp: pointUtcMs,
-        has_data: true,
-        in_bytes: inB,
-        out_bytes: outB,
-        total_bytes: inB + outB,
-        cumulative_bytes: startOffset + runningIn + runningOut,
-        cumulative_billable: todayCumBillable,
-        is_today: true,
+        has_data: hasData,
+        in_bytes: hasData ? inB : 0,
+        out_bytes: hasData ? outB : 0,
+        total_bytes: hasData ? inB + outB : 0,
+        cumulative_bytes: hasData ? startOffset + runningIn + runningOut : 0,
+        cumulative_billable: pointBillable,
+        is_today: isToday,
         is_forecast: false,
       });
     } else {
       // 未来推算点：严格不画柱体 (in_bytes=0, out_bytes=0)，虚线平滑延伸至周期结束日
       const dailyForecastBillable = computeBillableAmount(dailyAvgIn, dailyAvgOut, mode);
       // 周期终点是下一周期零点，不额外计入一个消耗日。
-      const futureStep = Math.min(cycle.daysRemaining, i - (todayIndex >= 0 ? todayIndex : cycle.daysElapsed));
-      const fCumBillable = lastValidCumBillable + dailyForecastBillable * Math.max(0, futureStep);
+      const futureStep = Math.max(0, Math.min(cycle.daysRemaining, i - (todayIndex >= 0 ? todayIndex : cycle.daysElapsed)));
+      const fCumBillable = meter ? meter.billable(dailyAvgIn * futureStep, dailyAvgOut * futureStep) : lastValidCumBillable + dailyForecastBillable * futureStep;
 
       points.push({
         date: dateStr,

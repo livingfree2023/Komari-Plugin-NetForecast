@@ -170,10 +170,12 @@ function calculateBillingCycle(resetDay = 1, now = new Date(), tzOffsetHours = 8
  * - 过去无数据天：cumulative_billable 为 null，不画 0 贴地折线
  * - 未来推算天：in_bytes / out_bytes 严格为 0，坚决不画任何柱体！
  */
-function buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, currentCycleBillable, cumulativeIn = 0, cumulativeOut = 0, now = new Date(), tzOffsetHours = 8) {
+function buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, currentCycleBillable, cumulativeIn = 0, cumulativeOut = 0, now = new Date(), tzOffsetHours = 8, calibration) {
   const todayStr = getTzDateParts(now, tzOffsetHours).dateStr;
   const cycleStartStr = formatDateToYMD(cycle.cycleStartDate, tzOffsetHours);
   const historyMap = indexDailyHistory(history, cycleStartStr, todayStr);
+  const activeCalibration = activeUsageCalibration(calibration, cycle, mode, now, tzOffsetHours);
+  const meter = createCalibrationMeter(activeCalibration);
   let totalHistIn = 0;
   let totalHistOut = 0;
 
@@ -184,7 +186,7 @@ function buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, current
 
   const totalHistBillable = computeBillableAmount(totalHistIn, totalHistOut, mode);
   // 若调用者另有已确认的账期累计，将其与可见日期记录的差额作为折线底数。
-  const startOffset = (currentCycleBillable > totalHistBillable) ? (currentCycleBillable - totalHistBillable) : 0;
+  const startOffset = !meter && currentCycleBillable > totalHistBillable ? currentCycleBillable - totalHistBillable : 0;
 
   const points = [];
   const cycleStartMs = cycle.cycleStartDate.getTime();
@@ -201,7 +203,6 @@ function buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, current
     const dateStr = formatDateToYMD(new Date(pointUtcMs), tzOffsetHours);
     const isToday = (dateStr === todayStr);
     const isPast = (pointUtcMs < nowMs) && !isToday;
-    const isFuture = (pointUtcMs > nowMs) && !isToday;
 
     if (isToday) {
       todayIndex = i;
@@ -209,70 +210,45 @@ function buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, current
 
     const rec = historyMap[dateStr];
 
-    if (isPast) {
-      if (rec && ((rec.in_bytes || 0) + (rec.out_bytes || 0) > 0)) {
-        runningIn += (rec.in_bytes || 0);
-        runningOut += (rec.out_bytes || 0);
-        const cumBillable = startOffset + computeBillableAmount(runningIn, runningOut, mode);
-        lastValidCumBillable = cumBillable;
-        points.push({
-          date: dateStr,
-          timestamp: pointUtcMs,
-          has_data: true,
-          in_bytes: rec.in_bytes || 0,
-          out_bytes: rec.out_bytes || 0,
-          total_bytes: (rec.in_bytes || 0) + (rec.out_bytes || 0),
-          cumulative_bytes: startOffset + runningIn + runningOut,
-          cumulative_billable: cumBillable,
-          is_today: false,
-          is_forecast: false,
-        });
-      } else {
-        // 过去无打点数据（如冷启动安装前或周期更早）：不画 0 贴地折线，cumulative_billable 为 null
-        points.push({
-          date: dateStr,
-          timestamp: pointUtcMs,
-          has_data: false,
-          in_bytes: 0,
-          out_bytes: 0,
-          total_bytes: 0,
-          cumulative_bytes: 0,
-          cumulative_billable: null,
-          is_today: false,
-          is_forecast: false,
-        });
-      }
-    } else if (isToday) {
+    if (isPast || isToday) {
       const inB = rec ? (rec.in_bytes || 0) : 0;
       const outB = rec ? (rec.out_bytes || 0) : 0;
-      runningIn += inB;
-      runningOut += outB;
-
-      // 今日点：平滑对齐，若有 startOffset 则精确对齐 currentCycleBillable；若无则自然累加，单调递增，杜绝暴跌
-      let todayCumBillable = startOffset + computeBillableAmount(runningIn, runningOut, mode);
-      if (currentCycleBillable > 0 && currentCycleBillable >= lastValidCumBillable) {
-        todayCumBillable = Math.max(currentCycleBillable, todayCumBillable);
+      const hasData = isToday || inB + outB > 0;
+      if (hasData) {
+        runningIn += inB;
+        runningOut += outB;
+        if (meter) meter.add(dateStr, inB, outB);
       }
-      lastValidCumBillable = todayCumBillable;
+
+      let pointBillable = null;
+      if (activeCalibration && meter) {
+        if (dateStr >= activeCalibration.date && (hasData || dateStr === activeCalibration.date)) pointBillable = meter.billable();
+      } else if (hasData) {
+        pointBillable = startOffset + computeBillableAmount(runningIn, runningOut, mode);
+        if (isToday && currentCycleBillable > 0 && currentCycleBillable >= lastValidCumBillable) {
+          pointBillable = Math.max(currentCycleBillable, pointBillable);
+        }
+      }
+      if (pointBillable !== null) lastValidCumBillable = pointBillable;
 
       points.push({
         date: dateStr,
         timestamp: pointUtcMs,
-        has_data: true,
-        in_bytes: inB,
-        out_bytes: outB,
-        total_bytes: inB + outB,
-        cumulative_bytes: startOffset + runningIn + runningOut,
-        cumulative_billable: todayCumBillable,
-        is_today: true,
+        has_data: hasData,
+        in_bytes: hasData ? inB : 0,
+        out_bytes: hasData ? outB : 0,
+        total_bytes: hasData ? inB + outB : 0,
+        cumulative_bytes: hasData ? startOffset + runningIn + runningOut : 0,
+        cumulative_billable: pointBillable,
+        is_today: isToday,
         is_forecast: false,
       });
     } else {
       // 未来推算点：严格不画柱体 (in_bytes=0, out_bytes=0)，虚线平滑延伸至周期结束日
       const dailyForecastBillable = computeBillableAmount(dailyAvgIn, dailyAvgOut, mode);
       // 周期终点是下一周期零点，不额外计入一个消耗日。
-      const futureStep = Math.min(cycle.daysRemaining, i - (todayIndex >= 0 ? todayIndex : cycle.daysElapsed));
-      const fCumBillable = lastValidCumBillable + dailyForecastBillable * Math.max(0, futureStep);
+      const futureStep = Math.max(0, Math.min(cycle.daysRemaining, i - (todayIndex >= 0 ? todayIndex : cycle.daysElapsed)));
+      const fCumBillable = meter ? meter.billable(dailyAvgIn * futureStep, dailyAvgOut * futureStep) : lastValidCumBillable + dailyForecastBillable * futureStep;
 
       points.push({
         date: dateStr,
@@ -377,10 +353,41 @@ function indexDailyHistory(history, startDate, endDate) {
   return byDate;
 }
 
+function activeUsageCalibration(calibration, cycle, mode, now, tzOffsetHours) {
+  if (!calibration || calibration.cycle_start !== cycle.cycleStart || calibration.cycle_end !== cycle.cycleEnd ||
+      calibration.mode !== mode || calibration.timezone_offset !== tzOffsetHours) return undefined;
+
+  const { applied_at, used_bytes, day_in_bytes, day_out_bytes, baseline_in_bytes, baseline_out_bytes } = calibration;
+  if (![applied_at, used_bytes, day_in_bytes, day_out_bytes, baseline_in_bytes, baseline_out_bytes].every(value => Number.isSafeInteger(value) && value >= 0) ||
+      applied_at < cycle.cycleStartDate.getTime() || applied_at >= cycle.cycleEndDate.getTime() || applied_at > now.getTime() ||
+      calibration.date !== formatDateToYMD(new Date(applied_at), tzOffsetHours)) return undefined;
+  return calibration;
+}
+
+function createCalibrationMeter(calibration) {
+  if (!calibration) return undefined;
+
+  const { date, mode, used_bytes, baseline_in_bytes, baseline_out_bytes, day_in_bytes, day_out_bytes } = calibration;
+  const modeledBaseline = computeBillableAmount(baseline_in_bytes, baseline_out_bytes, mode);
+  let subsequentIn = 0;
+  let subsequentOut = 0;
+  return {
+    add(day, inBytes, outBytes) {
+      if (day < date) return;
+      subsequentIn += Math.max(0, inBytes - (day === date ? day_in_bytes : 0));
+      subsequentOut += Math.max(0, outBytes - (day === date ? day_out_bytes : 0));
+    },
+    billable(extraIn = 0, extraOut = 0) {
+      const modeled = computeBillableAmount(baseline_in_bytes + subsequentIn + extraIn, baseline_out_bytes + subsequentOut + extraOut, mode);
+      return used_bytes + (modeled - modeledBaseline);
+    },
+  };
+}
+
 /**
  * 核心预测与状态推算（严格使用真实数据，绝不构造假数据）
  */
-function calculateNodeForecast(history, node, warningThresholdPercent = 90, now = new Date(), tzOffsetHours = 8, defaultResetDay = 1) {
+function calculateNodeForecast(history, node, warningThresholdPercent = 90, now = new Date(), tzOffsetHours = 8, defaultResetDay = 1, calibration) {
   const extracted = extractResetDayFromExpiredAt(node.expired_at, Number(node.traffic_reset_day) || defaultResetDay, tzOffsetHours);
   const resetDay = extracted.resetDay;
   const cycle = calculateBillingCycle(resetDay, now, tzOffsetHours);
@@ -388,19 +395,24 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
   const dailyHistory = indexDailyHistory(history, "", today);
 
   const mode = (node.traffic_limit_type || "sum");
+  const activeCalibration = activeUsageCalibration(calibration, cycle, mode, now, tzOffsetHours);
+  const meter = createCalibrationMeter(activeCalibration);
 
   // 1. 每日记录已按统计时区切日，并包含可用的实时采样增量。
   let cumulativeIn = 0;
   let cumulativeOut = 0;
   for (const record of Object.values(dailyHistory)) {
     if (record.date >= cycle.cycleStart) {
-      cumulativeIn += record.in_bytes || 0;
-      cumulativeOut += record.out_bytes || 0;
+      const inBytes = record.in_bytes || 0;
+      const outBytes = record.out_bytes || 0;
+      cumulativeIn += inBytes;
+      cumulativeOut += outBytes;
+      if (meter) meter.add(record.date, inBytes, outBytes);
     }
   }
 
   const cumulativePhysicalTotal = cumulativeIn + cumulativeOut;
-  const cumulativeBillable = computeBillableAmount(cumulativeIn, cumulativeOut, mode);
+  const cumulativeBillable = meter ? meter.billable() : computeBillableAmount(cumulativeIn, cumulativeOut, mode);
 
   // 2. 7 天移动平均日均增量（优先使用过去已完整天数的真实打点增量，无记录时根据真实累计和已过天数推算均速）
   const validPastDays = Object.values(dailyHistory)
@@ -430,12 +442,12 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
   }
 
   const dailyAvgTotal = dailyAvgIn + dailyAvgOut;
-  const dailyAvgBillable = computeBillableAmount(dailyAvgIn, dailyAvgOut, mode);
+  const dailyAvgBillable = meter ? meter.billable(dailyAvgIn, dailyAvgOut) - cumulativeBillable : computeBillableAmount(dailyAvgIn, dailyAvgOut, mode);
 
   const projectedIn = cumulativeIn + dailyAvgIn * cycle.daysRemaining;
   const projectedOut = cumulativeOut + dailyAvgOut * cycle.daysRemaining;
   const projectedPhysicalTotal = cumulativePhysicalTotal + dailyAvgTotal * cycle.daysRemaining;
-  const projectedBillable = computeBillableAmount(projectedIn, projectedOut, mode);
+  const projectedBillable = meter ? meter.billable(dailyAvgIn * cycle.daysRemaining, dailyAvgOut * cycle.daysRemaining) : computeBillableAmount(projectedIn, projectedOut, mode);
 
   const rawQuota = Number(node.traffic_limit) || 0;
   const hasQuota = rawQuota > 0;
@@ -460,7 +472,14 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
     } else if (projectedBillable >= rawQuota) {
       status = "CRITICAL";
       const remainingQuota = rawQuota - cumulativeBillable;
-      daysUntilExhaustion = dailyAvgBillable > 0 ? Math.max(1, Math.floor(remainingQuota / dailyAvgBillable)) : 999;
+      if (meter) {
+        daysUntilExhaustion = 1;
+        while (daysUntilExhaustion < cycle.daysRemaining && meter.billable(dailyAvgIn * daysUntilExhaustion, dailyAvgOut * daysUntilExhaustion) < rawQuota) {
+          daysUntilExhaustion++;
+        }
+      } else {
+        daysUntilExhaustion = dailyAvgBillable > 0 ? Math.max(1, Math.floor(remainingQuota / dailyAvgBillable)) : 999;
+      }
       const exDateObj = new Date(now.getTime() + daysUntilExhaustion * 24 * 60 * 60 * 1000);
       exhaustionDate = formatDateToYMD(exDateObj, tzOffsetHours);
       const overage = projectedBillable - rawQuota;
@@ -474,7 +493,7 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
     }
   }
 
-  const chartSeries = buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, cumulativeBillable, cumulativeIn, cumulativeOut, now, tzOffsetHours);
+  const chartSeries = buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, cumulativeBillable, cumulativeIn, cumulativeOut, now, tzOffsetHours, activeCalibration);
 
   return {
     node_id: node.uuid,
@@ -491,6 +510,14 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
     traffic_reset_day: resetDay,
     reset_day_desc: extracted.desc,
     cycle,
+    ...(activeCalibration && {
+      calibration: {
+        used_bytes: activeCalibration.used_bytes,
+        applied_at: activeCalibration.applied_at,
+        cycle_start: activeCalibration.cycle_start,
+        cycle_end: activeCalibration.cycle_end,
+      },
+    }),
     cumulative: {
       in_bytes: cumulativeIn,
       out_bytes: cumulativeOut,
@@ -529,12 +556,140 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
 }
 
 // 纯时序流量存储（只存流量采样统计，无数据就返回空，绝不伪造种子数据）
+function isCounter(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function readCounterPoints(records) {
+    const points = new Map();
+    for (const row of records) {
+        if (!row || !isCounter(row.net_total_down) || !isCounter(row.net_total_up))
+            continue;
+        const at = typeof row.time === "string"
+            ? Date.parse(row.time)
+            : typeof row.time === "number" ? (row.time < 1e11 ? row.time * 1000 : row.time) : NaN;
+        if (!Number.isFinite(at))
+            continue;
+        points.set(at, {
+            at,
+            down: row.net_total_down,
+            up: row.net_total_up,
+            inRate: isCounter(row.net_in) ? row.net_in : -1,
+            outRate: isCounter(row.net_out) ? row.net_out : -1,
+        });
+    }
+    return Array.from(points.values()).sort((a, b) => a.at - b.at);
+}
+function counterIncrease(before, after) {
+    return after >= before ? after - before : after;
+}
+function needsCounterReview(before, after) {
+    const seconds = (after.at - before.at) / 1000;
+    if (seconds <= 0)
+        return false;
+    const inRate = Math.max(before.inRate, after.inRate);
+    const outRate = Math.max(before.outRate, after.outRate);
+    if (inRate < 0 || outRate < 0 || inRate + outRate === 0)
+        return false;
+    const bothRising = after.down > before.down && after.up > before.up;
+    const bothStillHigh = after.down < before.down && after.up < before.up
+        && after.down > before.down / 4 && after.up > before.up / 4;
+    const observed = counterIncrease(before.down, after.down) + counterIncrease(before.up, after.up);
+    return (bothRising || bothStillHigh) && observed > 3 * (inRate + outRate) * seconds;
+}
+function hasRecentCounterCandidate(records, now) {
+    const points = readCounterPoints(records);
+    // The core keeps 5-minute rollups for 50 hours by default.
+    const earliest = now - 50 * 3600000;
+    return points.some((after, i) => i > 0 && after.at >= earliest - (after.at - points[i - 1].at)
+        && needsCounterReview(points[i - 1], after));
+}
+function contradictsRate(points, total, rate, seconds) {
+    const [earlier, before, after, later] = points;
+    const speeds = points.map(point => point[rate]);
+    if (speeds.some(speed => speed < 0) || Math.max(...speeds) === 0)
+        return false;
+    const preceding = before[total] - earlier[total];
+    const following = later[total] - after[total];
+    const observed = Math.abs(after[total] - before[total]);
+    const supported = Math.max(...speeds) * seconds;
+    return preceding >= 0 && following >= 0 && observed > 8 * Math.max(preceding, following, supported);
+}
+function detectCounterBreaks(records) {
+    const samples = readCounterPoints(records);
+    const result = [];
+    for (let i = 2; i + 1 < samples.length; i++) {
+        const [earlier, before, after, later] = samples.slice(i - 2, i + 2);
+        const step = after.at - before.at;
+        if (step > 300000 || before.at - earlier.at !== step || later.at - after.at !== step)
+            continue;
+        if (!needsCounterReview(before, after))
+            continue;
+        const evidence = [earlier, before, after, later];
+        if (contradictsRate(evidence, "down", "inRate", step / 1000)
+            && contradictsRate(evidence, "up", "outRate", step / 1000)) {
+            result.push({ before, after });
+        }
+    }
+    return result;
+}
+function bridgeCounterInterval(before, after, breaks) {
+    if (breaks.length === 0)
+        return null;
+    let down = 0;
+    let up = 0;
+    let baseline = before;
+    for (const change of breaks) {
+        if (change.before.down < baseline.down || change.before.up < baseline.up)
+            return null;
+        down += change.before.down - baseline.down;
+        up += change.before.up - baseline.up;
+        baseline = change.after;
+    }
+    if (after.down < baseline.down || after.up < baseline.up)
+        return null;
+    return { down: down + after.down - baseline.down, up: up + after.up - baseline.up };
+}
+function repairCounterHistory(history, records, breaks, timezoneOffset) {
+    if (!history.length || !breaks.length)
+        return history;
+    const points = readCounterPoints(records);
+    if (points.length < 2)
+        return history;
+    const step = Math.min(...points.slice(1).map((point, i) => point.at - points[i].at));
+    const byDate = new Map(history.map(row => [row.date, { ...row }]));
+    for (let i = 1; i < points.length; i++) {
+        const before = points[i - 1];
+        const after = points[i];
+        // Komari labels an aggregated record by the start of its bucket and takes
+        // the last counter inside that bucket. A break belongs to the current bucket.
+        const periodStart = before.at + step;
+        const periodEnd = after.at + step;
+        const changes = breaks.filter(change => change.after.at >= periodStart && change.after.at < periodEnd);
+        const repaired = bridgeCounterInterval(before, after, changes);
+        if (!repaired)
+            continue;
+        const date = new Date(after.at + timezoneOffset * 3600000).toISOString().slice(0, 10);
+        const row = byDate.get(date);
+        const priorDown = counterIncrease(before.down, after.down);
+        const priorUp = counterIncrease(before.up, after.up);
+        if (!row || row.in_bytes < priorDown || row.out_bytes < priorUp)
+            continue;
+        row.in_bytes += repaired.down - priorDown;
+        row.out_bytes += repaired.up - priorUp;
+        row.total_bytes = row.in_bytes + row.out_bytes;
+        row.counter_breaks = (row.counter_breaks || 0) + changes.length;
+    }
+    return Array.from(byDate.values());
+}
+
 class TrafficStorage {
   constructor() {
     this.baseDir = typeof __storageDir__ !== "undefined" && __storageDir__ ? __storageDir__ : "data/plugin-data/net-forecast";
     this.trafficFile = path ? path.join(this.baseDir, "traffic_records.json") : this.baseDir + "/traffic_records.json";
     this.trafficCache = {};
     this.lastCounters = {};
+    this.counterBreaks = Object.create(null);
+    this.calibrations = Object.create(null);
     this.load();
   }
 
@@ -556,6 +711,8 @@ class TrafficStorage {
           }
         }
         this.lastCounters = parsed.last_counters || {};
+        this.counterBreaks = Object.assign(Object.create(null), parsed.counter_breaks || {});
+        this.calibrations = Object.assign(Object.create(null), parsed.usage_calibrations || {});
       }
     } catch (e) {
       console.warn("[NetForecast] Storage load notice:", e);
@@ -563,17 +720,20 @@ class TrafficStorage {
   }
 
   save() {
-    if (!fs) return;
+    if (!fs) return false;
     try {
       if (!fs.existsSync(this.baseDir)) {
         fs.mkdirSync(this.baseDir, { recursive: true });
       }
+      const target = typeof fs.renameSync === "function" ? this.trafficFile + ".tmp" : this.trafficFile;
       fs.writeFileSync(
-        this.trafficFile,
+        target,
         JSON.stringify(
           {
             records: this.trafficCache,
             last_counters: this.lastCounters,
+            counter_breaks: this.counterBreaks,
+            usage_calibrations: this.calibrations,
             updated_at: new Date().toISOString(),
           },
           null,
@@ -581,13 +741,57 @@ class TrafficStorage {
         ),
         "utf-8"
       );
+      if (target !== this.trafficFile) fs.renameSync(target, this.trafficFile);
+      return true;
     } catch (e) {
       console.error("[NetForecast] Storage save error:", e);
+      return false;
     }
   }
 
   getNodeHistory(nodeId) {
     return this.trafficCache[nodeId] || [];
+  }
+
+  getLastSample(nodeId) {
+    const sample = this.lastCounters[nodeId];
+    return sample && readCounterPoints([{
+      time: sample.time, net_total_down: sample.in, net_total_up: sample.out,
+      net_in: sample.inRate, net_out: sample.outRate,
+    }])[0];
+  }
+
+  getCounterBreaks(nodeId) {
+    return this.counterBreaks[nodeId] || [];
+  }
+
+  setCounterBreaks(nodeId, changes, now) {
+    if (!changes.length) return;
+    const earliest = now.getTime() - 90 * 86400000;
+    const byTime = new Map(this.getCounterBreaks(nodeId).filter(change => change.after.at >= earliest)
+      .map(change => [change.after.at, change]));
+    for (const change of changes) byTime.set(change.after.at, change);
+    const previous = this.getCounterBreaks(nodeId);
+    this.counterBreaks[nodeId] = Array.from(byTime.values()).sort((a, b) => a.after.at - b.after.at);
+    if (!this.save()) {
+      this.counterBreaks[nodeId] = previous;
+      throw new Error("Could not persist counter break");
+    }
+  }
+
+  getCalibration(nodeId) {
+    return this.calibrations[nodeId];
+  }
+
+  setCalibration(nodeId, calibration) {
+    const previous = this.calibrations[nodeId];
+    if (calibration) this.calibrations[nodeId] = calibration;
+    else delete this.calibrations[nodeId];
+    if (!this.save()) {
+      if (previous) this.calibrations[nodeId] = previous;
+      else delete this.calibrations[nodeId];
+      throw new Error("Could not persist usage calibration");
+    }
   }
 
   setNodeDailyHistory(nodeId, dailyHistory) {
@@ -597,7 +801,9 @@ class TrafficStorage {
     existing.forEach((r) => { if (r && r.date) map[r.date] = r; });
     dailyHistory.forEach((r) => {
       if (r && r.date) {
-        map[r.date] = Object.assign({}, map[r.date] || {}, r);
+        const previous = map[r.date];
+        if (previous && previous.counter_breaks > 0 && !(r.counter_breaks > 0)) return;
+        map[r.date] = Object.assign({}, previous || {}, r);
       }
     });
     const merged = Object.keys(map).sort().map((d) => map[d]);
@@ -608,13 +814,15 @@ class TrafficStorage {
     this.save();
   }
 
-  recordSample(nodeId, currentIn, currentOut, now = new Date(), tzOffsetHours = 8) {
+  recordSample(nodeId, currentIn, currentOut, now = new Date(), tzOffsetHours = 8, inRate, outRate) {
     if (!nodeId || !Number.isFinite(currentIn) || !Number.isFinite(currentOut) || currentIn < 0 || currentOut < 0) return;
-    const last = this.lastCounters[nodeId];
+    const last = this.getLastSample(nodeId);
     this.lastCounters[nodeId] = {
       in: currentIn,
       out: currentOut,
       time: now.getTime(),
+      inRate,
+      outRate,
     };
 
     if (!last) {
@@ -622,11 +830,12 @@ class TrafficStorage {
       return;
     }
 
-    let deltaIn = currentIn >= last.in ? currentIn - last.in : currentIn;
-    let deltaOut = currentOut >= last.out ? currentOut - last.out : currentOut;
-
-    if (deltaIn > 500 * 1024 * 1024 * 1024) deltaIn = 0;
-    if (deltaOut > 500 * 1024 * 1024 * 1024) deltaOut = 0;
+    const [current] = readCounterPoints([{ time: now.getTime(), net_total_down: currentIn, net_total_up: currentOut }]);
+    const changes = this.getCounterBreaks(nodeId)
+      .filter(change => change.after.at >= last.at - 300000 && change.after.at <= current.at);
+    const bridged = bridgeCounterInterval(last, current, changes);
+    const deltaIn = bridged ? bridged.down : counterIncrease(last.down, currentIn);
+    const deltaOut = bridged ? bridged.up : counterIncrease(last.up, currentOut);
 
     if (deltaIn === 0 && deltaOut === 0) {
       return;
@@ -2574,6 +2783,69 @@ async function load() {
   let lastSnapshotUpdateTime = 0;
   let isRefreshingSnapshot = false;
   const SNAPSHOT_CACHE_TTL_MS = 180 * 1000;
+  const adminSyncReceipts = new Map();
+  const refining = new Map();
+  const lastRefinement = new Map();
+
+  function adminUser(req) {
+    const context = req.context;
+    const principal = context && context.principal;
+    return context && context.role === "admin" && principal && principal.type === "user"
+      && typeof principal.user_uuid === "string" && principal.user_uuid ? principal.user_uuid : null;
+  }
+
+  async function refineCounterBreaks(uuid, now) {
+    if (!server.call) return;
+    if (refining.has(uuid)) return refining.get(uuid);
+    const previous = lastRefinement.get(uuid);
+    if (previous !== undefined && now.getTime() - previous < 5 * 60000) return;
+    lastRefinement.set(uuid, now.getTime());
+    const pending = (async () => {
+      try {
+        const result = await server.call("public:getRecordsByUUID", { uuid, load_type: "network", hours: "48" });
+        const records = result && Array.isArray(result.records) ? result.records : [];
+        const confirmed = detectCounterBreaks(records);
+        const known = new Set(storage.getCounterBreaks(uuid).map(change => change.after.at));
+        const discovered = confirmed.filter(change => !known.has(change.after.at));
+        if (discovered.length) {
+          storage.setCounterBreaks(uuid, discovered, now);
+          lastSnapshotUpdateTime = 0;
+          console.log(JSON.stringify({ plugin: "net-forecast", event: "counter_break_confirmed",
+            node_id: uuid, timestamps: discovered.map(change => new Date(change.after.at).toISOString()) }));
+        }
+      } catch (e) {
+        console.warn("[NetForecast] Counter history refinement unavailable:", String(e));
+      }
+    })();
+    refining.set(uuid, pending);
+    try {
+      await pending;
+    } finally {
+      refining.delete(uuid);
+    }
+  }
+
+  function takeClientSample(client, now, tzOffset) {
+    storage.recordSample(client.uuid, client.net_total_down, client.net_total_up, now, tzOffset, client.net_in, client.net_out);
+  }
+
+  async function pollClientSample(client, now, tzOffset) {
+    const before = storage.getLastSample(client.uuid);
+    const [after] = readCounterPoints([{
+      time: now.getTime(), net_total_down: client.net_total_down, net_total_up: client.net_total_up,
+      net_in: client.net_in, net_out: client.net_out,
+    }]);
+    if (before && after && needsCounterReview(before, after)) {
+      await refineCounterBreaks(client.uuid, now);
+      const latest = storage.getLastSample(client.uuid);
+      if (!latest || latest.at !== before.at || latest.down !== before.down || latest.up !== before.up) return;
+      const changes = storage.getCounterBreaks(client.uuid)
+        .filter(change => change.after.at >= before.at - 300000 && change.after.at <= after.at);
+      // Allow the next fine bucket to complete before charging a suspect interval.
+      if (!bridgeCounterInterval(before, after, changes) && after.at - before.at < 1500000) return;
+    }
+    takeClientSample(client, now, tzOffset);
+  }
 
   // 1. 全节点 30 天预测总览接口
   const handleOverview = async (req, res) => {
@@ -2583,7 +2855,7 @@ async function load() {
       const body = req.body ? parseBody(req.body) : {};
 
       // 1. 若为只读 GET 请求（或未传 clients 的空请求），且当前内存中已存在完整的全局快照，直接复用秒级响应（数据 100% 对齐，0 次计算开销）
-      if ((!body.clients || body.clients.length === 0) && latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && latestDebugSnapshot.nodes && latestDebugSnapshot.nodes.length > 0) {
+      if ((!body.clients || body.clients.length === 0) && lastSnapshotUpdateTime > 0 && latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && latestDebugSnapshot.nodes && latestDebugSnapshot.nodes.length > 0) {
         const crit = latestDebugSnapshot.nodes.filter((n) => n.status === "CRITICAL").length;
         const warn = latestDebugSnapshot.nodes.filter((n) => n.status === "WARNING").length;
         const safe = latestDebugSnapshot.nodes.filter((n) => n.status === "SAFE").length;
@@ -2610,12 +2882,39 @@ async function load() {
       }
 
       const now = new Date();
+      const editor = adminUser(req);
+      const rawByNode = body.raw_records_map || {};
+      if (editor) {
+        const candidates = clients.filter(c => {
+          const raw = rawByNode[c.uuid];
+          return raw && Array.isArray(raw.records) && hasRecentCounterCandidate(raw.records, now.getTime());
+        });
+        for (let i = 0; i < candidates.length; i += 4) {
+          await Promise.all(candidates.slice(i, i + 4).map(c => refineCounterBreaks(c.uuid, now)));
+        }
+      }
       const list = clients.map((c) => {
         // 日记录已衔接实时增量，合并时覆盖相同日期的本地采样。
-        storage.recordSample(c.uuid, c.net_total_down, c.net_total_up, now, tzOffset);
-        storage.setNodeDailyHistory(c.uuid, c.daily_history);
+        takeClientSample(c, now, tzOffset);
+        const raw = rawByNode[c.uuid];
+        const supplied = Array.isArray(c.daily_history)
+          ? c.daily_history.filter(row => row && typeof row.date === "string").map(row => ({ ...row, counter_breaks: undefined }))
+          : [];
+        const daily = raw && Array.isArray(raw.records)
+          ? repairCounterHistory(supplied, raw.records, storage.getCounterBreaks(c.uuid), tzOffset) : supplied;
+        storage.setNodeDailyHistory(c.uuid, daily);
         const history = storage.getNodeHistory(c.uuid);
-        return calculateNodeForecast(history, c, config.warning_threshold, now, tzOffset, config.default_reset_day);
+        if (editor && raw && Array.isArray(raw.records) && raw.records.length > 0 && !c.fetch_failed
+          && raw.has_live_sample !== false
+          && (raw.live_sample_at == null || (Number.isFinite(raw.live_sample_at)
+            && raw.live_sample_at >= now.getTime() - 5 * 60000 && raw.live_sample_at <= now.getTime() + 30000))
+          && Number.isFinite(raw.net_total_down) && Number.isFinite(raw.net_total_up)
+          && Array.isArray(daily) && daily.some(row => row.date === formatDateToYMD(now, tzOffset))) {
+          adminSyncReceipts.set(c.uuid, { editor, at: now.getTime(), tzOffset, history: history.map(row => ({ ...row })) });
+        } else if (editor && raw) {
+          adminSyncReceipts.delete(c.uuid);
+        }
+        return calculateNodeForecast(history, c, config.warning_threshold, now, tzOffset, config.default_reset_day, storage.getCalibration(c.uuid));
       });
 
       const criticalCount = list.filter((n) => n.status === "CRITICAL").length;
@@ -2638,6 +2937,7 @@ async function load() {
           latestDebugSnapshot.nodes = snapNodes;
           latestDebugSnapshot.meta.node_count = snapNodes.length;
           latestDebugSnapshot.meta.server_time = new Date().toISOString();
+          latestDebugSnapshot.raw_records_map = Object.assign({}, latestDebugSnapshot.raw_records_map || {}, rawByNode);
         } else if (hasFullHistory || list.length >= latestDebugSnapshot.nodes.length) {
           latestDebugSnapshot = {
             meta: {
@@ -2739,7 +3039,7 @@ async function load() {
 
         const list = clients.map((c) => {
           const history = storage.getNodeHistory(c.uuid);
-          return calculateNodeForecast(history, c, config.warning_threshold, new Date(), tzOffset, config.default_reset_day);
+          return calculateNodeForecast(history, c, config.warning_threshold, new Date(), tzOffset, config.default_reset_day, storage.getCalibration(c.uuid));
         });
 
         latestDebugSnapshot = {
@@ -2778,6 +3078,70 @@ async function load() {
   };
 
   server.route("GET", "/api/plugin/net-forecast/export.json", handleExportJson);
+  server.route("POST", "/api/plugin/net-forecast/calibration", async (req, res) => {
+    const editor = adminUser(req);
+    if (!editor) {
+      sendJSON(res, { ok: false, error: "需要 Komari 管理员登录" }, 403);
+      return;
+    }
+    const headers = req.headers || {};
+    if (!/^application\/json(?:\s*;|$)/i.test(String(headers["content-type"] || headers["Content-Type"] || ""))) {
+      sendJSON(res, { ok: false, error: "校准请求必须使用 JSON" }, 415);
+      return;
+    }
+    try {
+      const body = parseBody(req.body) || {};
+      const clear = body.operation === "clear";
+      if (typeof body.uuid !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(body.uuid)
+        || (!clear && (!Number.isSafeInteger(body.used_bytes) || body.used_bytes < 0 || body.operation !== undefined))) {
+        sendJSON(res, { ok: false, error: "节点或厂商用量无效" }, 400);
+        return;
+      }
+      const clients = await fetchCoreClients();
+      const client = clients.find(c => c.uuid === body.uuid);
+      if (!client) {
+        sendJSON(res, { ok: false, error: "找不到该节点" }, 404);
+        return;
+      }
+      if (clear) {
+        storage.setCalibration(body.uuid);
+      } else {
+        const config = await getConfig();
+        const now = new Date();
+        const date = formatDateToYMD(now, config.timezone_offset);
+        const receipt = adminSyncReceipts.get(body.uuid);
+        const history = receipt ? receipt.history : [];
+        const day = history.find(row => row.date === date);
+        if (!receipt || receipt.editor !== editor || now.getTime() - receipt.at > 5 * 60000
+          || receipt.tzOffset !== config.timezone_offset
+          || !day || formatDateToYMD(new Date(receipt.at), config.timezone_offset) !== date) {
+          sendJSON(res, { ok: false, error: "暂未取得本节点的最新用量，请刷新后重试" }, 409);
+          return;
+        }
+        const forecast = calculateNodeForecast(history, client, config.warning_threshold, now,
+          config.timezone_offset, config.default_reset_day);
+        storage.setCalibration(body.uuid, {
+          cycle_start: forecast.cycle.cycleStart,
+          cycle_end: forecast.cycle.cycleEnd,
+          timezone_offset: config.timezone_offset,
+          mode: forecast.traffic_limit_type,
+          date,
+          applied_at: receipt.at,
+          used_bytes: body.used_bytes,
+          day_in_bytes: day.in_bytes,
+          day_out_bytes: day.out_bytes,
+          baseline_in_bytes: forecast.cumulative.in_bytes,
+          baseline_out_bytes: forecast.cumulative.out_bytes,
+        });
+      }
+      lastSnapshotUpdateTime = 0;
+      res.setHeader("Cache-Control", "no-store");
+      sendJSON(res, { ok: true });
+    } catch (e) {
+      sendJSON(res, { ok: false, error: "无法保存厂商用量校准" }, 500);
+      console.warn("[NetForecast] Calibration save failed:", String(e));
+    }
+  });
   server.route("GET", "/api/plugin/net-forecast/debug.json", handleExportJson);
   server.route("GET", "/api/plugin/net-forecast/debug", handleExportJson);
   server.route("GET", "/api/plugin/net-forecast/overview", handleOverview);
@@ -2829,8 +3193,9 @@ async function load() {
           const clients = await fetchCoreClients();
           if (Array.isArray(clients)) {
             const tzOffset = config.timezone_offset !== undefined && !isNaN(config.timezone_offset) ? Number(config.timezone_offset) : 8;
-            for (const c of clients) {
-              storage.recordSample(c.uuid, c.net_total_down, c.net_total_up, new Date(), tzOffset);
+            const now = new Date();
+            for (let i = 0; i < clients.length; i += 4) {
+              await Promise.all(clients.slice(i, i + 4).map(c => pollClientSample(c, now, tzOffset)));
             }
           }
         }
@@ -2855,7 +3220,7 @@ async function load() {
   // 5. RPC
   server.registerRPC("netForecast:getOverview", async () => {
     const config = await getConfig();
-    if (latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && Array.isArray(latestDebugSnapshot.nodes) && latestDebugSnapshot.nodes.length > 0) {
+    if (lastSnapshotUpdateTime > 0 && latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && Array.isArray(latestDebugSnapshot.nodes) && latestDebugSnapshot.nodes.length > 0) {
       return {
         ok: true,
         nodes: latestDebugSnapshot.nodes,
@@ -2867,7 +3232,7 @@ async function load() {
       ok: true,
       nodes: clients.map((c) => {
         const history = storage.getNodeHistory(c.uuid);
-        return calculateNodeForecast(history, c, config.warning_threshold, new Date(), tzOffset, config.default_reset_day);
+        return calculateNodeForecast(history, c, config.warning_threshold, new Date(), tzOffset, config.default_reset_day, storage.getCalibration(c.uuid));
       }),
     };
   });

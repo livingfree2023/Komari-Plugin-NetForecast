@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
-import { TrafficRecord } from "./types";
+import { TrafficRecord, UsageCalibration } from "./types";
+import { bridgeCounterInterval, CounterBreak, readCounterPoints } from "./counters";
 
 declare const __storageDir__: string | undefined;
 
@@ -9,7 +10,9 @@ export class StorageManager {
   private trafficFile: string;
 
   private trafficCache: Record<string, TrafficRecord[]> = {};
-  private lastKnownCounters: Record<string, { in: number; out: number; time: number }> = {};
+  private lastKnownCounters: Record<string, { in: number; out: number; time: number; inRate?: number; outRate?: number }> = {};
+  private counterBreaks: Record<string, CounterBreak[]> = {};
+  private calibrations: Record<string, UsageCalibration> = {};
 
   constructor() {
     if (typeof __storageDir__ !== "undefined" && __storageDir__) {
@@ -48,6 +51,8 @@ export class StorageManager {
           }
         }
         this.lastKnownCounters = parsed.last_counters || {};
+        this.counterBreaks = parsed.counter_breaks || {};
+        this.calibrations = parsed.usage_calibrations || {};
       }
     } catch (err) {
       console.warn("[NetForecast] Error reading traffic file:", err);
@@ -61,12 +66,15 @@ export class StorageManager {
         fs.mkdirSync(this.baseDir, { recursive: true });
       }
 
+      const temporary = this.trafficFile + ".tmp";
       fs.writeFileSync(
-        this.trafficFile,
+        temporary,
         JSON.stringify(
           {
             records: this.trafficCache,
             last_counters: this.lastKnownCounters,
+            counter_breaks: this.counterBreaks,
+            usage_calibrations: this.calibrations,
             updated_at: new Date().toISOString(),
           },
           null,
@@ -74,8 +82,11 @@ export class StorageManager {
         ),
         "utf-8"
       );
+      fs.renameSync(temporary, this.trafficFile);
+      return true;
     } catch (err) {
       console.error("[NetForecast] Failed to save storage:", err);
+      return false;
     }
   }
 
@@ -84,6 +95,47 @@ export class StorageManager {
    */
   public getNodeHistory(nodeId: string): TrafficRecord[] {
     return this.trafficCache[nodeId] || [];
+  }
+
+  public getLastSample(nodeId: string) {
+    const sample = this.lastKnownCounters[nodeId];
+    return sample && readCounterPoints([{
+      time: sample.time, net_total_down: sample.in, net_total_up: sample.out,
+      net_in: sample.inRate, net_out: sample.outRate,
+    }])[0];
+  }
+
+  public getCounterBreaks(nodeId: string): CounterBreak[] {
+    return this.counterBreaks[nodeId] || [];
+  }
+
+  public setCounterBreaks(nodeId: string, changes: CounterBreak[], now: Date) {
+    if (!changes.length) return;
+    const earliest = now.getTime() - 90 * 86400_000;
+    const byTime = new Map(this.getCounterBreaks(nodeId).filter(change => change.after.at >= earliest)
+      .map(change => [change.after.at, change]));
+    for (const change of changes) byTime.set(change.after.at, change);
+    const previous = this.getCounterBreaks(nodeId);
+    this.counterBreaks[nodeId] = Array.from(byTime.values()).sort((a, b) => a.after.at - b.after.at);
+    if (!this.save()) {
+      this.counterBreaks[nodeId] = previous;
+      throw new Error("Could not persist counter break");
+    }
+  }
+
+  public getCalibration(nodeId: string): UsageCalibration | undefined {
+    return this.calibrations[nodeId];
+  }
+
+  public setCalibration(nodeId: string, calibration?: UsageCalibration) {
+    const previous = this.calibrations[nodeId];
+    if (calibration) this.calibrations[nodeId] = calibration;
+    else delete this.calibrations[nodeId];
+    if (!this.save()) {
+      if (previous) this.calibrations[nodeId] = previous;
+      else delete this.calibrations[nodeId];
+      throw new Error("Could not persist usage calibration");
+    }
   }
 
   /**
@@ -96,7 +148,10 @@ export class StorageManager {
       if (record && record.date) byDate.set(record.date, record);
     }
     for (const record of history) {
-      if (record && record.date) byDate.set(record.date, record);
+      if (!record || !record.date) continue;
+      const previous = byDate.get(record.date);
+      if (previous?.counter_breaks && !record.counter_breaks) continue;
+      byDate.set(record.date, record);
     }
     this.trafficCache[nodeId] = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date)).slice(-90);
     this.save();
@@ -105,14 +160,16 @@ export class StorageManager {
   /**
    * 记录实时采样的流量计数器并换算为每日增量
    */
-  public recordSample(nodeId: string, currentIn: unknown, currentOut: unknown, now: Date = new Date(), tzOffsetHours: number = 8) {
+  public recordSample(nodeId: string, currentIn: unknown, currentOut: unknown, now: Date = new Date(), tzOffsetHours: number = 8, inRate?: number, outRate?: number) {
     if (!nodeId || typeof currentIn !== "number" || typeof currentOut !== "number") return;
     if (!Number.isFinite(currentIn) || !Number.isFinite(currentOut) || currentIn < 0 || currentOut < 0) return;
-    const last = this.lastKnownCounters[nodeId];
+    const last = this.getLastSample(nodeId);
     this.lastKnownCounters[nodeId] = {
       in: currentIn,
       out: currentOut,
       time: now.getTime(),
+      inRate,
+      outRate,
     };
 
     if (!last) {
@@ -121,13 +178,12 @@ export class StorageManager {
       return;
     }
 
-    // 增量计算，考虑网卡计数器回绕（reset/overflow）
-    let deltaIn = currentIn >= last.in ? currentIn - last.in : currentIn;
-    let deltaOut = currentOut >= last.out ? currentOut - last.out : currentOut;
-
-    // 忽略异常的超大跳跃（如 > 500GB 单次间隔）
-    if (deltaIn > 500 * 1024 * 1024 * 1024) deltaIn = 0;
-    if (deltaOut > 500 * 1024 * 1024 * 1024) deltaOut = 0;
+    const [current] = readCounterPoints([{ time: now.getTime(), net_total_down: currentIn, net_total_up: currentOut }]);
+    const changes = this.getCounterBreaks(nodeId)
+      .filter(change => change.after.at >= last.at - 300_000 && change.after.at <= current.at);
+    const bridged = bridgeCounterInterval(last, current, changes);
+    const deltaIn = bridged?.down ?? (currentIn >= last.down ? currentIn - last.down : currentIn);
+    const deltaOut = bridged?.up ?? (currentOut >= last.up ? currentOut - last.up : currentOut);
 
     // 如果两者均为 0 则无需额外产生空写
     if (deltaIn === 0 && deltaOut === 0) {

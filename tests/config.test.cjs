@@ -4,7 +4,7 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const source = fs.readFileSync(require('node:path').join(__dirname, '../script.js'), 'utf8');
 
-async function boot(config) {
+async function boot(config, options = {}) {
   const routes = new Map();
   const crons = [];
   const injections = [];
@@ -14,8 +14,18 @@ async function boot(config) {
     cron: (expr, handler) => crons.push({ expr, handler }),
     injectHTML: (...args) => injections.push(args),
     registerRPC() {},
+    call: options.call,
   };
-  const context = { require: name => { if (name === 'server') return server; throw Error('No filesystem in test'); }, console, module: { exports: {} } };
+  const context = {
+    require: name => {
+      if (name === 'server') return server;
+      if (name === 'fs' && options.disk) return options.disk;
+      throw Error('Unavailable in test: ' + name);
+    },
+    Date: options.Date || Date,
+    console,
+    module: { exports: {} },
+  };
   vm.createContext(context);
   vm.runInContext(source, context);
   await context.module.exports.load();
@@ -41,6 +51,137 @@ test('delayed host config controls cron, widget and overview reset day including
   const forecast = app.context.calculateNodeForecast;
   assert.equal(forecast([], { uuid: 'test', traffic_reset_day: 12 }, 75, new Date(), 0, 22).traffic_reset_day, 12);
   assert.equal(forecast([], { uuid: 'test', traffic_reset_day: 12, expired_at: '2027-10-18' }, 75, new Date(), 0, 22).traffic_reset_day, 18);
+});
+
+function memoryDisk() {
+  const files = new Map();
+  return {
+    existsSync: key => files.has(key), mkdirSync() {},
+    readFileSync: key => files.get(key), writeFileSync: (key, value) => files.set(key, value),
+    renameSync(from, to) { files.set(to, files.get(from)); files.delete(from); },
+  };
+}
+
+function fixedClock(value) {
+  const time = () => Date.parse(typeof value === 'function' ? value() : value);
+  return class extends Date {
+    constructor(...args) { super(...(args.length ? args : [time()])); }
+    static now() { return time(); }
+  };
+}
+
+const admin = { role: 'admin', principal: { type: 'user', user_uuid: 'admin-test' } };
+async function route(app, name, body, context = admin, headers = { 'content-type': 'application/json' }) {
+  let result;
+  const response = { setHeader() {}, end(value) { result = JSON.parse(value); } };
+  await app.routes.get(name)({ context, headers, body: body === undefined ? undefined : JSON.stringify(body) }, response);
+  return [response.statusCode || 200, result];
+}
+
+test('trusted refinement repairs old break once and persists across a restart and expired fine history', async () => {
+  const uuid = 'rebase-node';
+  const disk = memoryDisk();
+  const config = { timezone_offset: 8, default_reset_day: 22 };
+  const date = '2026-11-30';
+  const start = '2026-11-30T00:';
+  const record = (time, down, up, net_in = 2, net_out = 2) => ({time, net_total_down: down, net_total_up: up, net_in, net_out});
+  const fine = [
+    record(start + '35:00Z', 10000, 10000),
+    record(start + '40:00Z', 10600, 10600),
+    record(start + '45:00Z', 9000000000, 8000000000),
+    record(start + '50:00Z', 9000000600, 8000000600),
+  ];
+  const coarse = [record('2026-11-29T00:00:00Z', 9900, 9800), record(start + '00:00Z', 9000002000, 8000003000)];
+  const down = coarse[1].net_total_down - coarse[0].net_total_down;
+  const up = coarse[1].net_total_up - coarse[0].net_total_up;
+  const body = { clients: [{ uuid, daily_history: [{ date, in_bytes: down, out_bytes: up, total_bytes: down + up }] }],
+    raw_records_map: { [uuid]: { records: coarse } } };
+  let probes = 0;
+  const call = async method => {
+    if (method === 'public:getRecordsByUUID') { probes++; return { records: fine }; }
+    return {};
+  };
+  const runtime = await boot(config, { disk, call, Date: fixedClock('2026-12-01T06:40:00Z') });
+  const overview = 'POST /api/plugin/net-forecast/overview';
+  const [, raw] = await route(runtime, overview, body, {});
+  assert.equal(raw.nodes[0].cumulative.billable_bytes, down + up);
+  assert.equal(probes, 0);
+  const [, corrected] = await route(runtime, overview, body);
+  assert.equal(corrected.nodes[0].cumulative.billable_bytes, 6500);
+  assert.equal(probes, 1);
+  const restarted = await boot(config, { disk, call, Date: fixedClock('2026-12-06T06:40:00Z') });
+  const [, replay] = await route(restarted, overview, body);
+  assert.equal(replay.nodes[0].cumulative.billable_bytes, 6500);
+  assert.equal(probes, 1);
+});
+
+test('background sampling waits for fine evidence and skips an agent counter break', async () => {
+  const uuid = 'cron-node';
+  let time = '2026-11-30T00:44:00Z';
+  let current = [10600, 10600];
+  let complete = false;
+  const fine = [
+    ['35', 10000, 10000], ['40', 10600, 10600],
+    ['45', 9000000000, 8000000000], ['50', 9000000600, 8000000600],
+  ].map(([minute, net_total_down, net_total_up]) => ({
+    time: '2026-11-30T00:' + minute + ':00Z', net_total_down, net_total_up, net_in: 2, net_out: 2,
+  }));
+  const call = async method => {
+    if (method === 'admin:listClients') return [{ uuid }];
+    if (method === 'common:getNodesLatestStatus') return {
+      [uuid]: { network: { totalDown: current[0], totalUp: current[1], down: 2, up: 2 } },
+    };
+    if (method === 'public:getRecordsByUUID') return { records: complete ? fine : fine.slice(0, -1) };
+    return {};
+  };
+  const runtime = await boot({ timezone_offset: 8 }, { disk: memoryDisk(), call, Date: fixedClock(() => time) });
+  await runtime.crons[0].handler();
+  time = '2026-11-30T00:47:00Z';
+  current = [9000000200, 8000000200];
+  await runtime.crons[0].handler();
+  const [, pending] = await route(runtime, 'GET /api/plugin/net-forecast/export.json', undefined);
+  assert.equal(pending.nodes[0].cumulative.billable_bytes, 0);
+  time = '2026-11-30T00:53:00Z';
+  complete = true;
+  current = [9000000600, 8000000600];
+  await runtime.crons[0].handler();
+  const [, repaired] = await route(runtime, 'GET /api/plugin/net-forecast/export.json', undefined);
+  assert.equal(repaired.nodes[0].cumulative.billable_bytes, 1200);
+});
+
+test('only admins can persist or revoke a calibration anchored to their fresh node sync', async () => {
+  const uuid = 'manual-node';
+  const disk = memoryDisk();
+  const now = fixedClock('2026-12-01T06:40:00Z');
+  const config = { timezone_offset: 8, default_reset_day: 22 };
+  const client = { uuid, traffic_limit: 100000, net_total_down: 1000, net_total_up: 2000 };
+  const call = async method => method === 'admin:listClients' ? [client] : {};
+  const body = (incoming, outgoing, sampleTime = now.now()) => ({
+    clients: [{ ...client, daily_history: [{ date: '2026-12-01', in_bytes: incoming, out_bytes: outgoing, total_bytes: incoming + outgoing }] }],
+    raw_records_map: { [uuid]: { records: [{ time: '2026-12-01T00:00:00Z', net_total_down: 1000, net_total_up: 2000 }],
+      net_total_down: 1000, net_total_up: 2000, live_sample_at: sampleTime } },
+  });
+  const runtime = await boot(config, { disk, call, Date: now });
+  const calibration = 'POST /api/plugin/net-forecast/calibration';
+  const overview = 'POST /api/plugin/net-forecast/overview';
+  const update = { uuid, used_bytes: 600 };
+  assert.equal((await route(runtime, calibration, update, {}))[0], 403);
+  assert.equal((await route(runtime, calibration, update, admin, {}))[0], 415);
+  await route(runtime, overview, body(90, 80, now.now() - 600000));
+  assert.equal((await route(runtime, calibration, update))[0], 409);
+  await route(runtime, overview, body(90, 80));
+  await route(runtime, overview, body(100, 100), {});
+  assert.equal((await route(runtime, calibration, update))[0], 200);
+  const restarted = await boot(config, { disk, call, Date: now });
+  const [, calibrated] = await route(restarted, overview, body(100, 100));
+  assert.equal(calibrated.nodes[0].cumulative.billable_bytes, 630);
+  assert.equal(calibrated.nodes[0].calibration.used_bytes, 600);
+  const clear = { uuid, operation: 'clear' };
+  assert.equal((await route(restarted, calibration, clear, {}))[0], 403);
+  assert.equal((await route(restarted, calibration, clear))[0], 200);
+  const [, uncalibrated] = await route(restarted, overview, body(100, 100));
+  assert.equal(uncalibrated.nodes[0].cumulative.billable_bytes, 200);
+  assert.equal(uncalibrated.nodes[0].calibration, undefined);
 });
 
 test('empty host config retains documented defaults', async () => {

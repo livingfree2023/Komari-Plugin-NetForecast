@@ -11,6 +11,7 @@ export interface TrafficRecord {
   has_data?: boolean;
   is_forecast?: boolean;
   is_today?: boolean;
+  counter_breaks?: number;
 }
 
 /**
@@ -55,6 +56,20 @@ export interface BillingCycle {
   daysRemaining: number;
 }
 
+export interface UsageCalibration {
+  cycle_start: string;
+  cycle_end: string;
+  timezone_offset: number;
+  mode: ThresholdMode;
+  date: string;
+  applied_at: number;
+  used_bytes: number;
+  day_in_bytes: number;
+  day_out_bytes: number;
+  baseline_in_bytes: number;
+  baseline_out_bytes: number;
+}
+
 export interface NodeForecastData {
   node_id: string;
   node_name: string;
@@ -70,6 +85,7 @@ export interface NodeForecastData {
   traffic_reset_day: number; // 1-31 (从 expired_at 提取的月份日期，默认1)
   reset_day_desc: string;
   cycle: BillingCycle;
+  calibration?: Pick<UsageCalibration, "used_bytes" | "applied_at" | "cycle_start" | "cycle_end">;
   cumulative: {
     in_bytes: number;
     out_bytes: number;

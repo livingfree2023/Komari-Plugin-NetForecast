@@ -74,6 +74,80 @@ test('a raw counter without baseline samples cannot create billing usage', () =>
   assert.equal(result.chart_series.find(point => point.is_today).total_bytes, 0);
 });
 
+const calibration = {
+  cycle_start: '2026-11-07', cycle_end: '2026-12-07', timezone_offset: 8,
+  mode: 'sum', date: '2026-11-09', applied_at: Date.parse('2026-11-09T04:00:00Z'),
+  used_bytes: 400, day_in_bytes: 2, day_out_bytes: 3, baseline_in_bytes: 32, baseline_out_bytes: 15,
+};
+
+test('calibration anchors billable usage and leaves physical bars independent', () => {
+  const anchorDay = forecastHistory.filter(point => point.date < '2026-11-09');
+  anchorDay.push({ date: '2026-11-09', in_bytes: 2, out_bytes: 3 });
+  const initial = context.calculateNodeForecast(anchorDay, forecastNode, 90, new Date(calibration.applied_at), 8, 1, calibration);
+  assert.equal(initial.cumulative.billable_bytes, 400);
+  assert.equal(initial.chart_series.find(point => point.is_today).cumulative_billable, 400);
+
+  const result = context.calculateNodeForecast(forecastHistory, forecastNode, 90, now, 8, 1, calibration);
+  const first = result.chart_series[0];
+  const anchor = result.chart_series.find(point => point.date === calibration.date);
+  const today = result.chart_series.find(point => point.is_today);
+  assert.equal(first.cumulative_billable, null);
+  assert.deepEqual([first.in_bytes, first.out_bytes], [30, 12]);
+  assert.equal(anchor.cumulative_billable, 420);
+  assert.deepEqual([anchor.in_bytes, anchor.out_bytes], [5, 20]);
+  assert.equal(today.cumulative_billable, 427);
+  assert.equal(result.cumulative.billable_bytes, 427);
+  assert.equal(result.cumulative.physical_total, 74);
+  assert.equal(result.projected.billable_bytes, 427 + 29 * result.cycle.daysRemaining);
+  assert.equal(result.chart_series.at(-1).cumulative_billable, result.projected.billable_bytes);
+  assert.deepEqual(Object.keys(result.calibration).sort(), ['applied_at', 'cycle_end', 'cycle_start', 'used_bytes']);
+  assert.equal(result.calibration.used_bytes, 400);
+});
+
+for (const [mode, expected, expectedDays] of [['max', 252, 5], ['min', 321, 3]]) {
+  test(`calibrated ${mode}: projection and alert use the frozen directional baseline`, () => {
+    const calibrated = {
+      ...calibration, mode, date: '2026-11-08', applied_at: Date.parse('2026-11-08T04:00:00Z'),
+      used_bytes: 250, day_in_bytes: 0, day_out_bytes: 10, baseline_in_bytes: 100, baseline_out_bytes: 10,
+    };
+    const history = [
+      { date: '2026-11-07', in_bytes: 100, out_bytes: 0 },
+      { date: '2026-11-08', in_bytes: 0, out_bytes: 20 },
+      { date: '2026-11-09', in_bytes: 1, out_bytes: 60 },
+      { date: '2026-11-10', in_bytes: 1, out_bytes: 1 },
+    ];
+    const node = { ...forecastNode, traffic_limit: 390, traffic_limit_type: mode };
+    const result = context.calculateNodeForecast(history, node, 90, now, 8, 1, calibrated);
+    const days = result.cycle.daysRemaining;
+    const choose = mode === 'max' ? Math.max : Math.min;
+    const expectedProjection = 250 + choose(102 + 24 * days, 81 + 32 * days) - choose(100, 10);
+    assert.equal(result.cumulative.billable_bytes, expected);
+    assert.equal(result.status, 'CRITICAL');
+    assert.equal(result.days_until_exhaustion, expectedDays);
+    assert.equal(result.projected.billable_bytes, expectedProjection);
+    assert.equal(result.chart_series.at(-1).cumulative_billable, expectedProjection);
+  });
+}
+
+test('calibration expires on reset and is ignored after configuration changes', () => {
+  for (const stored of [
+    { ...calibration, timezone_offset: 0 }, { ...calibration, mode: 'download' },
+    { ...calibration, date: '2026-11-10', applied_at: now.getTime() + 1 },
+    { ...calibration, date: '2026-11-08' }, { ...calibration, used_bytes: -1 },
+  ]) {
+    const result = context.calculateNodeForecast(forecastHistory, forecastNode, 90, now, 8, 1, stored);
+    assert.equal(result.cumulative.billable_bytes, 74);
+    assert.equal(Object.hasOwn(result, 'calibration'), false);
+  }
+
+  const reset = new Date('2026-12-06T16:00:00Z');
+  const history = [...forecastHistory, row('2026-12-07', 8)];
+  const result = context.calculateNodeForecast(history, forecastNode, 90, reset, 8, 1, calibration);
+  assert.equal(result.cycle.cycleStart, '2026-12-07');
+  assert.equal(result.cumulative.billable_bytes, 16);
+  assert.equal(Object.hasOwn(result, 'calibration'), false);
+});
+
 test('TypeScript source and deployed script produce identical cycle series', () => {
   const ts = require('typescript');
   const compiled = ts.transpileModule(fs.readFileSync(path.join(__dirname, '../src/forecast.ts'), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -83,11 +157,13 @@ test('TypeScript source and deployed script produce identical cycle series', () 
   const args = [history, 'sum', cycle, 1, 1, 60, 30, 30, now, 8];
   assert.equal(JSON.stringify(typed.exports.buildCycleSeries(...args)), JSON.stringify(context.buildCycleSeries(...args)));
 
-  const forecastArgs = [forecastHistory, forecastNode, 90, now, 8];
-  const deployed = context.calculateNodeForecast(...forecastArgs);
-  const reference = typed.exports.calculateNodeForecast(...forecastArgs);
-  for (const field of ['cumulative', 'daily_avg', 'projected', 'status', 'chart_series']) {
-    assert.equal(JSON.stringify(reference[field]), JSON.stringify(deployed[field]), field);
+  for (const entry of [undefined, calibration]) {
+    const forecastArgs = [forecastHistory, forecastNode, 90, now, 8, 1, entry];
+    const deployed = context.calculateNodeForecast(...forecastArgs);
+    const reference = typed.exports.calculateNodeForecast(...forecastArgs);
+    for (const field of ['cumulative', 'daily_avg', 'projected', 'status', 'calibration', 'chart_series']) {
+      assert.equal(JSON.stringify(reference[field]), JSON.stringify(deployed[field]), field);
+    }
   }
 });
 

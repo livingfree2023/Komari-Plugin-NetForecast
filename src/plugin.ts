@@ -1,7 +1,34 @@
 import { definePlugin, jsonResponse, server } from "@komari-monitor/plugin-sdk";
+import type { PluginRequest, RouteHandler } from "@komari-monitor/plugin-sdk";
+import { bridgeCounterInterval, detectCounterBreaks, hasRecentCounterCandidate, needsCounterReview, readCounterPoints, repairCounterHistory } from "./counters";
 import { StorageManager } from "./storage";
-import { calculateNodeForecast } from "./forecast";
-import { NodeCoreConfig, PluginConfig } from "./types";
+import { calculateNodeForecast, getTzDateParts } from "./forecast";
+import type { NodeCoreConfig, PluginConfig, TrafficRecord } from "./types";
+
+type NetworkRecords = Parameters<typeof readCounterPoints>[0];
+type RawHistory = {
+  records?: NetworkRecords;
+  net_total_down?: number;
+  net_total_up?: number;
+  live_sample_at?: number | string | null;
+  has_live_sample?: boolean;
+};
+type CoreStatusByNode = Record<string, { network?: { totalUp?: number; totalDown?: number; total_up?: number; total_down?: number; up?: number; down?: number } }>;
+
+const syncFreshnessMs = 5 * 60_000;
+
+function adminUser(req: PluginRequest): string | undefined {
+  const principal = req.context?.principal;
+  return req.context?.role === "admin" && principal?.type === "user" ? principal.user_uuid || undefined : undefined;
+}
+
+function hasFreshLiveCounters(raw: RawHistory, now: number): boolean {
+  if (raw.has_live_sample === false || typeof raw.net_total_down !== "number" || !Number.isFinite(raw.net_total_down) || raw.net_total_down < 0
+      || typeof raw.net_total_up !== "number" || !Number.isFinite(raw.net_total_up) || raw.net_total_up < 0) return false;
+  if (raw.live_sample_at == null) return true;
+  const at = typeof raw.live_sample_at === "string" ? Date.parse(raw.live_sample_at) : raw.live_sample_at;
+  return Number.isFinite(at) && at <= now + 30_000 && now - at <= syncFreshnessMs;
+}
 
 export default definePlugin({
   async load() {
@@ -36,7 +63,8 @@ export default definePlugin({
     /** 辅助解析请求体 JSON */
     const parseBody = (body: string) => {
       try {
-        return JSON.parse(body || "{}");
+        const data = JSON.parse(body || "{}");
+        return data && typeof data === "object" && !Array.isArray(data) ? data : {};
       } catch (e) {
         return {};
       }
@@ -46,54 +74,136 @@ export default definePlugin({
      * 从 Komari 核心服务直接获取实时 Client 列表（永远以核心数据库为准）
      */
     const fetchCoreClients = async (fallbackClients?: NodeCoreConfig[]): Promise<NodeCoreConfig[]> => {
-      // 1. 如果前端请求体中直接传入了最新读取的核心客户端列表，直接采用
-      if (Array.isArray(fallbackClients) && fallbackClients.length > 0) {
-        return fallbackClients;
-      }
-
-      // 2. 尝试通过内部 RPC 直接读取 Komari 核心数据库
-      if (server.call) {
+      let clients = Array.isArray(fallbackClients) ? fallbackClients : [];
+      if (!clients.length && server.call) {
         try {
           const res = await server.call("admin:listClients").catch(() => null);
           if (Array.isArray(res) && res.length > 0) {
-            return res;
-          }
-          const altRes = await server.call("common:getNodes").catch(() => null);
-          if (Array.isArray(altRes) && altRes.length > 0) {
-            return altRes;
+            clients = res;
+          } else {
+            const altRes = await server.call("common:getNodes").catch(() => null);
+            if (Array.isArray(altRes)) clients = altRes;
           }
         } catch (e) {
           console.warn("[NetForecast] RPC call to core clients notice:", e);
         }
       }
 
-      return [];
+      if (clients.length && server.call) {
+        try {
+          const response = await server.call<CoreStatusByNode | { data: CoreStatusByNode }>("common:getNodesLatestStatus").catch(() => null);
+          const statuses = (response as { data?: CoreStatusByNode } | null)?.data || (response as CoreStatusByNode | null);
+          for (const client of clients) {
+            const network = statuses?.[client.uuid]?.network;
+            if (!network) continue;
+            client.net_total_up ??= network.totalUp ?? network.total_up;
+            client.net_total_down ??= network.totalDown ?? network.total_down;
+            if (typeof network.up === "number") client.net_out = network.up;
+            if (typeof network.down === "number") client.net_in = network.down;
+          }
+        } catch (e) {
+          console.warn("[NetForecast] getNodesLatestStatus RPC notice:", e);
+        }
+      }
+      return clients;
     };
 
+    const adminSyncReceipts = new Map<string, { editor: string; at: number; tzOffset: number; history: TrafficRecord[] }>();
+    const refining = new Map<string, Promise<void>>();
+    const lastRefinement = new Map<string, number>();
+
+    async function refineCounterBreaks(uuid: string, now: Date) {
+      if (!server.call) return;
+      const inFlight = refining.get(uuid);
+      if (inFlight) return inFlight;
+      const previous = lastRefinement.get(uuid);
+      if (previous !== undefined && now.getTime() - previous < syncFreshnessMs) return;
+      lastRefinement.set(uuid, now.getTime());
+
+      const pending = (async () => {
+        try {
+          const result = await server.call<{ records?: NetworkRecords }>("public:getRecordsByUUID", { uuid, load_type: "network", hours: "48" });
+          const confirmed = detectCounterBreaks(Array.isArray(result?.records) ? result.records : []);
+          const known = new Set(storage.getCounterBreaks(uuid).map(change => change.after.at));
+          const discovered = confirmed.filter(change => !known.has(change.after.at));
+          if (discovered.length) {
+            storage.setCounterBreaks(uuid, discovered, now);
+            console.log(JSON.stringify({ plugin: "net-forecast", event: "counter_break_confirmed",
+              node_id: uuid, timestamps: discovered.map(change => new Date(change.after.at).toISOString()) }));
+          }
+        } catch (e) {
+          console.warn("[NetForecast] Counter history refinement unavailable:", String(e));
+        }
+      })();
+      refining.set(uuid, pending);
+      try {
+        await pending;
+      } finally {
+        refining.delete(uuid);
+      }
+    }
+
+    function takeClientSample(client: NodeCoreConfig, now: Date, tzOffset: number) {
+      storage.recordSample(client.uuid, client.net_total_down, client.net_total_up, now, tzOffset, client.net_in, client.net_out);
+    }
+
+    async function pollClientSample(client: NodeCoreConfig, now: Date, tzOffset: number) {
+      const before = storage.getLastSample(client.uuid);
+      const [after] = readCounterPoints([{
+        time: now.getTime(), net_total_down: client.net_total_down, net_total_up: client.net_total_up,
+        net_in: client.net_in, net_out: client.net_out,
+      }]);
+      if (before && after && needsCounterReview(before, after)) {
+        await refineCounterBreaks(client.uuid, now);
+        const latest = storage.getLastSample(client.uuid);
+        if (!latest || latest.at !== before.at || latest.down !== before.down || latest.up !== before.up) return;
+        const changes = storage.getCounterBreaks(client.uuid)
+          .filter(change => change.after.at >= before.at - 300_000 && change.after.at <= after.at);
+        // Allow the next fine bucket to complete before charging a suspect interval.
+        if (!bridgeCounterInterval(before, after, changes) && after.at - before.at < 25 * 60_000) return;
+      }
+      takeClientSample(client, now, tzOffset);
+    }
+
     // 1. 获取所有节点 30 天流量堆叠与未来预测总览接口 (支持 GET 或 POST 附带最新核心客户端)
-    const handleOverview = async (req: any, res: any) => {
+    const handleOverview: RouteHandler = async (req, res) => {
       try {
         const config = await getPluginConfig();
         const body = req.body ? parseBody(req.body) : {};
-        let clients = await fetchCoreClients(body.clients);
-
-        // 如果未查到节点，直接返回空数组，绝不添加模拟节点
-        if (!clients) {
-          clients = [];
+        const clients = await fetchCoreClients(body.clients);
+        const now = new Date();
+        const tzOffset = config.timezone_offset;
+        const editor = adminUser(req);
+        const rawByNode: Record<string, RawHistory | undefined> = body.raw_records_map || {};
+        if (editor) {
+          const candidates = clients.filter(client => {
+            const raw = rawByNode[client.uuid];
+            return raw && Array.isArray(raw.records) && hasRecentCounterCandidate(raw.records, now.getTime());
+          });
+          for (let index = 0; index < candidates.length; index += 4) {
+            await Promise.all(candidates.slice(index, index + 4).map(client => refineCounterBreaks(client.uuid, now)));
+          }
         }
 
-        const now = new Date();
-        const nodesOverview = clients.map((client) => {
+        const today = getTzDateParts(now, tzOffset).dateStr;
+        const nodesOverview = clients.map(client => {
           const uuid = client.uuid;
-
-          // 日记录已衔接实时增量，合并时覆盖相同日期的本地采样。
-          storage.recordSample(uuid, client.net_total_down, client.net_total_up, now, config.timezone_offset);
-          if (Array.isArray(client.daily_history) && client.daily_history.length > 0) {
-            storage.setNodeHistory(uuid, client.daily_history);
-          }
-
+          takeClientSample(client, now, tzOffset);
+          const raw = rawByNode[uuid];
+          const supplied = Array.isArray(client.daily_history)
+            ? client.daily_history.filter(row => row && typeof row.date === "string").map(row => ({ ...row, counter_breaks: undefined }))
+            : [];
+          const daily = raw && Array.isArray(raw.records)
+            ? repairCounterHistory(supplied, raw.records, storage.getCounterBreaks(uuid), tzOffset) : supplied;
+          if (Array.isArray(daily) && daily.length) storage.setNodeHistory(uuid, daily);
           const history = storage.getNodeHistory(uuid);
-          return calculateNodeForecast(history, client, config.warning_threshold, now, config.timezone_offset, config.default_reset_day);
+          if (editor && raw && Array.isArray(raw.records) && raw.records.length && !client.fetch_failed
+              && hasFreshLiveCounters(raw, now.getTime()) && Array.isArray(daily) && daily.some(row => row.date === today)) {
+            adminSyncReceipts.set(uuid, { editor, at: now.getTime(), tzOffset, history: history.map(row => ({ ...row })) });
+          } else if (editor && raw) {
+            adminSyncReceipts.delete(uuid);
+          }
+          return calculateNodeForecast(history, client, config.warning_threshold, now, tzOffset, config.default_reset_day, storage.getCalibration(uuid));
         });
 
         // 状态统计
@@ -111,17 +221,84 @@ export default definePlugin({
             warning_count: warningCount,
             safe_count: safeCount,
             no_quota_count: noQuotaCount,
+            timezone_offset: tzOffset,
           },
           nodes: nodesOverview,
         });
-      } catch (err: any) {
-        res.statusCode = 500;
-        jsonResponse(res, { ok: false, error: err.message || String(err) });
+      } catch (error) {
+        jsonResponse(res, { ok: false, error: String(error) }, 500);
       }
     };
 
     server.route("GET", "/api/plugin/net-forecast/overview", handleOverview);
     server.route("POST", "/api/plugin/net-forecast/overview", handleOverview);
+
+    server.route("POST", "/api/plugin/net-forecast/calibration", async (req, res) => {
+      const editor = adminUser(req);
+      if (!editor) {
+        jsonResponse(res, { ok: false, error: "需要 Komari 管理员登录" }, 403);
+        return;
+      }
+      const contentType = Object.entries(req.headers || {}).find(([name]) => name.toLowerCase() === "content-type")?.[1];
+      const mediaType = Array.isArray(contentType) ? contentType[0] : contentType;
+      if (mediaType?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+        jsonResponse(res, { ok: false, error: "需要 application/json 请求格式" }, 415);
+        return;
+      }
+
+      try {
+        const { uuid, operation, used_bytes: usedBytes } = parseBody(req.body);
+        const clear = operation === "clear";
+        if (typeof uuid !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(uuid)
+            || (!clear && (operation !== undefined || !Number.isSafeInteger(usedBytes) || usedBytes < 0))) {
+          jsonResponse(res, { ok: false, error: "节点或厂商用量无效" }, 400);
+          return;
+        }
+
+        const client = (await fetchCoreClients()).find(item => item.uuid === uuid);
+        if (!client) {
+          jsonResponse(res, { ok: false, error: "找不到该节点" }, 404);
+          return;
+        }
+
+        if (clear) {
+          storage.setCalibration(uuid);
+        } else {
+          const config = await getPluginConfig();
+          const now = new Date();
+          const date = getTzDateParts(now, config.timezone_offset).dateStr;
+          const receipt = adminSyncReceipts.get(uuid);
+          const day = receipt?.history.find(row => row.date === date);
+          if (!receipt || receipt.editor !== editor || now.getTime() - receipt.at > syncFreshnessMs || receipt.tzOffset !== config.timezone_offset
+              || !day || getTzDateParts(new Date(receipt.at), config.timezone_offset).dateStr !== date) {
+            jsonResponse(res, { ok: false, error: "暂未取得本节点的最新用量，请刷新后重试" }, 409);
+            return;
+          }
+
+          const forecast = calculateNodeForecast(receipt.history, client, config.warning_threshold, now,
+            config.timezone_offset, config.default_reset_day);
+          storage.setCalibration(uuid, {
+            cycle_start: forecast.cycle.cycleStart,
+            cycle_end: forecast.cycle.cycleEnd,
+            timezone_offset: config.timezone_offset,
+            mode: forecast.traffic_limit_type,
+            date,
+            applied_at: receipt.at,
+            used_bytes: usedBytes,
+            day_in_bytes: day.in_bytes,
+            day_out_bytes: day.out_bytes,
+            baseline_in_bytes: forecast.cumulative.in_bytes,
+            baseline_out_bytes: forecast.cumulative.out_bytes,
+          });
+        }
+
+        res.setHeader("Cache-Control", "no-store");
+        jsonResponse(res, { ok: true });
+      } catch (error) {
+        jsonResponse(res, { ok: false, error: "无法保存厂商用量校准" }, 500);
+        console.warn("[NetForecast] Calibration save failed:", String(error));
+      }
+    });
 
     // 2. 节点限额与计费类型修改：直接回写至 Komari 核心数据库，插件自身不落盘缓存
     server.route("POST", "/api/plugin/net-forecast/update-quota", async (req, res) => {
@@ -168,13 +345,10 @@ export default definePlugin({
     try {
       server.cron(config.auto_collect_cron, async () => {
         try {
-          if (server.call) {
-            const clients = await server.call("admin:listClients").catch(() => null);
-            if (Array.isArray(clients)) {
-              for (const c of clients) {
-                storage.recordSample(c.uuid, c.net_total_down, c.net_total_up, new Date(), config.timezone_offset);
-              }
-            }
+          const clients = await fetchCoreClients();
+          const now = new Date();
+          for (let index = 0; index < clients.length; index += 4) {
+            await Promise.all(clients.slice(index, index + 4).map(client => pollClientSample(client, now, config.timezone_offset)));
           }
         } catch (e) {
           // ignore background poll error
@@ -193,7 +367,7 @@ export default definePlugin({
         count: clients.length,
         nodes: clients.map((c) => {
           const history = storage.getNodeHistory(c.uuid);
-          return calculateNodeForecast(history, c, config.warning_threshold, new Date(), config.timezone_offset, config.default_reset_day);
+          return calculateNodeForecast(history, c, config.warning_threshold, new Date(), config.timezone_offset, config.default_reset_day, storage.getCalibration(c.uuid));
         }),
       };
     });

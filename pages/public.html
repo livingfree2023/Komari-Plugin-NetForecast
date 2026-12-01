@@ -930,7 +930,7 @@
     <!-- 底部调试与数据导出栏 -->
     <footer class="debug-footer-bar">
       <div class="footer-meta">
-        <span>NetForecast v26.1126.1</span>
+        <span>NetForecast v26.1130.1</span>
         <span class="dot">•</span>
         <span id="footerNodeCount">0 个节点已加载</span>
         <span class="dot">•</span>
@@ -1215,7 +1215,7 @@
     /* =========================================================================
      * SWR 缓存调度与轻量非阻塞进度指示器 (Stale-While-Revalidate & Progressive UI)
      * ========================================================================= */
-    const OVERVIEW_CACHE_KEY = "nf_overview_cache_v3";
+    const OVERVIEW_CACHE_KEY = "nf_overview_cache_v4";
     let syncProgressTimeout = null;
 
     /**
@@ -1406,6 +1406,59 @@
     }
 
     // 单节点重试逻辑
+    async function fetchNodeTraffic(client, nodeId, historyTimeout, recentTimeout) {
+      let rawRecordsList = [];
+      let recFetchError = null;
+      try {
+        const response = await fetchWithTimeout(
+          "/api/records/load?uuid=" + encodeURIComponent(nodeId) + "&load_type=network&hours=720",
+          { cache: "no-store" }, historyTimeout
+        );
+        if (response.ok) {
+          const payload = await response.json();
+          const records = (payload.data && payload.data.records) || payload.records;
+          if (Array.isArray(records)) rawRecordsList = records;
+        } else {
+          recFetchError = "HTTP " + response.status + ": " + response.statusText;
+        }
+      } catch (error) {
+        recFetchError = error.message || String(error);
+      }
+
+      let netTotalUp = readNetworkCounter(client.net_total_up);
+      let netTotalDown = readNetworkCounter(client.net_total_down);
+      let liveSampleAt = null;
+      let hasLiveSample = false;
+      // Read the live tail after the history to avoid interpreting an older
+      // live counter as a reset at the last history sample.
+      try {
+        const response = await fetchWithTimeout("/api/recent/" + encodeURIComponent(nodeId), { cache: "no-store" }, recentTimeout);
+        if (response.ok) {
+          const payload = await response.json();
+          const recent = Array.isArray(payload.data) ? payload.data : (Array.isArray(payload) ? payload : []);
+          const latest = recent[recent.length - 1];
+          if (latest) {
+            const network = latest.network || {};
+            const up = readNetworkCounter(latest.net_total_up, readNetworkCounter(network.totalUp ?? network.total_up));
+            const down = readNetworkCounter(latest.net_total_down, readNetworkCounter(network.totalDown ?? network.total_down));
+            if (up !== null) netTotalUp = up;
+            if (down !== null) netTotalDown = down;
+            hasLiveSample = up !== null && down !== null;
+            const sampledAt = Date.parse(latest.updated_at || latest.time || "");
+            if (Number.isFinite(sampledAt)) liveSampleAt = sampledAt;
+          }
+        }
+      } catch (error) {}
+
+      const now = new Date();
+      const latestBucket = Date.parse(rawRecordsList[rawRecordsList.length - 1]?.time || "");
+      const liveIsOlder = liveSampleAt !== null && Number.isFinite(latestBucket) && liveSampleAt < latestBucket;
+      const dailyHistory = rawRecordsList.length > 0
+        ? aggregateDailyFromRecords(rawRecordsList, liveIsOlder ? null : netTotalUp, liveIsOlder ? null : netTotalDown, now, state.timezoneOffset)
+        : [];
+      return { netTotalUp, netTotalDown, liveSampleAt, hasLiveSample, dailyHistory, rawRecordsList, recFetchError };
+    }
+
     async function retrySingleNode(nodeId, shouldReRender = true) {
       const btn = document.getElementById(`btn-retry-${nodeId}`);
       if (btn) {
@@ -1418,45 +1471,8 @@
         client = (state.rawNodes || []).find((n) => n.node_id === nodeId) || { uuid: nodeId };
       }
 
-      let netTotalUp = readNetworkCounter(client.net_total_up);
-      let netTotalDown = readNetworkCounter(client.net_total_down);
-      let dailyHistory = [];
-      let recFetchError = null;
-      let rawRecordsList = [];
-
-      try {
-        const recentRes = await fetchWithTimeout(`/api/recent/${encodeURIComponent(nodeId)}`, { cache: "no-store" }, 6000);
-        if (recentRes.ok) {
-          const recentJson = await recentRes.json();
-          const recList = (recentJson.data && Array.isArray(recentJson.data)) ? recentJson.data : (Array.isArray(recentJson) ? recentJson : []);
-          if (recList.length > 0) {
-            const latest = recList[recList.length - 1];
-            if (latest.network) {
-              netTotalUp = readNetworkCounter(latest.network.totalUp ?? latest.network.total_up, netTotalUp);
-              netTotalDown = readNetworkCounter(latest.network.totalDown ?? latest.network.total_down, netTotalDown);
-            }
-            netTotalUp = readNetworkCounter(latest.net_total_up, netTotalUp);
-            netTotalDown = readNetworkCounter(latest.net_total_down, netTotalDown);
-          }
-        }
-      } catch (e) {}
-
-      try {
-        const recRes = await fetchWithTimeout(`/api/records/load?uuid=${encodeURIComponent(nodeId)}&load_type=network&hours=720`, { cache: "no-store" }, 15000);
-        if (recRes.ok) {
-          const recJson = await recRes.json();
-          const recList = (recJson.data && recJson.data.records) || recJson.records || [];
-          if (Array.isArray(recList) && recList.length > 0) {
-            rawRecordsList = recList;
-            const tzOffset = (state.timezoneOffset !== undefined) ? state.timezoneOffset : 8;
-            dailyHistory = aggregateDailyFromRecords(recList, netTotalUp, netTotalDown, new Date(), tzOffset);
-          }
-        } else {
-          recFetchError = `HTTP ${recRes.status}: ${recRes.statusText}`;
-        }
-      } catch (err) {
-        recFetchError = err.message || String(err);
-      }
+      const { netTotalUp, netTotalDown, liveSampleAt, hasLiveSample, dailyHistory, rawRecordsList, recFetchError } =
+        await fetchNodeTraffic(client, nodeId, 15000, 6000);
 
       const nodeName = client.name || client.node_name || nodeId;
       state.rawRecordsMap[nodeId] = {
@@ -1464,6 +1480,8 @@
         uuid: nodeId,
         net_total_up: netTotalUp,
         net_total_down: netTotalDown,
+        live_sample_at: liveSampleAt,
+        has_live_sample: hasLiveSample,
         records_count: rawRecordsList.length,
         records: rawRecordsList,
         daily_history: dailyHistory,
@@ -1489,7 +1507,7 @@
         const res = await fetchWithTimeout("/api/plugin/net-forecast/overview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ clients: [enrichedClient] })
+          body: JSON.stringify({ clients: [enrichedClient], raw_records_map: { [nodeId]: state.rawRecordsMap[nodeId] } })
         }, 10000);
 
         if (res.ok) {
@@ -1649,52 +1667,17 @@
 
         // 2. 分批并发拉取各节点的实时上报状态 (/api/recent/:uuid) 与 30 天真实历史打点 (/api/records/load)
         const clientsWithHistory = await mapConcurrent(coreClients, 4, async (client) => {
-          let netTotalUp = readNetworkCounter(client.net_total_up);
-          let netTotalDown = readNetworkCounter(client.net_total_down);
-          let dailyHistory = [];
           const nodeName = client.name || client.uuid || "未知节点";
-          let recFetchError = null;
-
-          try {
-            const recentRes = await fetchWithTimeout(`/api/recent/${encodeURIComponent(client.uuid)}`, { cache: "no-store" }, 5000);
-            if (recentRes.ok) {
-              const recentJson = await recentRes.json();
-              const recList = (recentJson.data && Array.isArray(recentJson.data)) ? recentJson.data : (Array.isArray(recentJson) ? recentJson : []);
-              if (recList.length > 0) {
-                const latest = recList[recList.length - 1];
-                if (latest.network) {
-                  netTotalUp = readNetworkCounter(latest.network.totalUp ?? latest.network.total_up, netTotalUp);
-                  netTotalDown = readNetworkCounter(latest.network.totalDown ?? latest.network.total_down, netTotalDown);
-                }
-                netTotalUp = readNetworkCounter(latest.net_total_up, netTotalUp);
-                netTotalDown = readNetworkCounter(latest.net_total_down, netTotalDown);
-              }
-            }
-          } catch (e) {}
-
-          let rawRecordsList = [];
-          try {
-            const recRes = await fetchWithTimeout(`/api/records/load?uuid=${encodeURIComponent(client.uuid)}&load_type=network&hours=720`, { cache: "no-store" }, 8000);
-            if (recRes.ok) {
-              const recJson = await recRes.json();
-              const recList = (recJson.data && recJson.data.records) || recJson.records || [];
-              if (Array.isArray(recList) && recList.length > 0) {
-                rawRecordsList = recList;
-                const tzOffset = (state.timezoneOffset !== undefined) ? state.timezoneOffset : 8;
-                dailyHistory = aggregateDailyFromRecords(recList, netTotalUp, netTotalDown, new Date(), tzOffset);
-              }
-            } else {
-              recFetchError = `HTTP ${recRes.status}: ${recRes.statusText}`;
-            }
-          } catch (err) {
-            recFetchError = err.message || String(err);
-          }
+          const { netTotalUp, netTotalDown, liveSampleAt, hasLiveSample, dailyHistory, rawRecordsList, recFetchError } =
+            await fetchNodeTraffic(client, client.uuid, 8000, 5000);
 
           state.rawRecordsMap[client.uuid] = {
             name: nodeName,
             uuid: client.uuid,
             net_total_up: netTotalUp,
             net_total_down: netTotalDown,
+            live_sample_at: liveSampleAt,
+            has_live_sample: hasLiveSample,
             records_count: rawRecordsList.length,
             records: rawRecordsList,
             daily_history: dailyHistory,
@@ -1913,9 +1896,9 @@
             <div class="node-kpi-item">
               <div class="kpi-title">
                 <span>当月已用计费流量</span>
-                <span style="color:var(--cumulative);">● 累计</span>
+                <span style="color:var(--cumulative);">● ${node.calibration ? "厂商校准" : "累计"}</span>
               </div>
-              <div class="kpi-number">${node.cumulative.billable_formatted}</div>
+              <div class="kpi-number">${node.calibration ? formatBytes(node.cumulative.billable_bytes).replace(/([KMGTPE])B$/, "$1iB") : node.cumulative.billable_formatted}</div>
               <div class="kpi-detail">物理入站: ${node.cumulative.in_formatted} | 物理出站: ${node.cumulative.out_formatted}</div>
             </div>
 
@@ -2302,7 +2285,7 @@
               <div class="tooltip-row"><span>${totLabel}</span> <span>${formatBytes(it.total_bytes)}</span></div>
               <div class="tooltip-row" style="border-top:1px dashed rgba(255,255,255,0.15); padding-top:4px; margin-top:5px;">
                 <span style="color:var(--cumulative);">● 计费累计:</span>
-                <strong style="color:var(--cumulative);">${formatBytes(it.cumulative_billable)}</strong>
+                <strong style="color:var(--cumulative);">${it.cumulative_billable == null ? "—" : formatBytes(it.cumulative_billable)}</strong>
               </div>
             `;
           }

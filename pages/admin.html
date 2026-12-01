@@ -617,6 +617,78 @@
       background: #4f46e5;
     }
 
+    .usage-calibration-dialog {
+      margin: auto;
+      max-height: calc(100dvh - 32px);
+      overflow-y: auto;
+      color: var(--text-main);
+      color-scheme: dark;
+    }
+
+    .usage-calibration-dialog:not([open]) {
+      display: none;
+    }
+
+    .usage-calibration-dialog::backdrop {
+      background: rgba(0, 0, 0, 0.65);
+      backdrop-filter: blur(5px);
+    }
+
+    .calibration-form {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .calibration-summary {
+      display: grid;
+      gap: 10px;
+      padding: 12px;
+      border: 1px solid var(--card-border);
+      border-radius: 8px;
+      background: #0f172a;
+    }
+
+    .calibration-summary div {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 4px 12px;
+    }
+
+    .calibration-summary dt, .calibration-note {
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .calibration-inputs {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(128px, 40%);
+      gap: 8px;
+    }
+
+    .calibration-inputs input, .calibration-inputs select {
+      width: 100%;
+    }
+
+    .calibration-actions {
+      flex-wrap: wrap;
+    }
+
+    .calibration-revoke {
+      margin-right: auto;
+    }
+
+    .calibration-error {
+      font-size: 13px;
+      color: #fca5a5;
+    }
+
+    .calibration-actions button:disabled {
+      cursor: wait;
+      opacity: 0.65;
+    }
+
 
     /* 顶部非阻塞极细渐变进度条 */
     .top-progress-bar {
@@ -934,7 +1006,7 @@
     <!-- 底部调试与数据导出栏 -->
     <footer class="debug-footer-bar">
       <div class="footer-meta">
-        <span>NetForecast v26.1126.1</span>
+        <span>NetForecast v26.1130.1</span>
         <span class="dot">•</span>
         <span id="footerNodeCount">0 个节点已加载</span>
         <span class="dot">•</span>
@@ -981,11 +1053,42 @@
         </div>
       </div>
       <div class="modal-actions">
+        <button class="btn-secondary" id="btnOpenUsageCalibration" type="button" onclick="openUsageCalibration()">校准本期用量</button>
         <button class="btn-secondary" onclick="closeNodeModal()">取消</button>
         <button class="btn-primary" id="btnSaveNodeModal" onclick="saveNodeModal()">保存并写入数据库</button>
       </div>
     </div>
   </div>
+
+  <dialog class="modal usage-calibration-dialog" id="usageCalibrationDialog" aria-labelledby="usageCalibrationTitle" oncancel="onUsageCalibrationCancel(event)" onclose="onUsageCalibrationClose()">
+    <form class="calibration-form" onsubmit="saveUsageCalibration(event)">
+      <h2 class="modal-title" id="usageCalibrationTitle">用厂商数据校准本期用量</h2>
+      <p class="calibration-note">节点 <strong id="usageCalibrationNode"></strong></p>
+      <dl class="calibration-summary">
+        <div><dt>插件当前已用</dt><dd id="usageCalibrationCurrent"></dd></div>
+        <div><dt>本期重置时间</dt><dd id="usageCalibrationReset"></dd></div>
+      </dl>
+      <div class="form-group">
+        <label for="usageCalibrationValue">厂商面板显示的已用量</label>
+        <div class="calibration-inputs">
+          <input id="usageCalibrationValue" type="number" min="0" step="any" inputmode="decimal" placeholder="例如 79.39" required autofocus>
+          <select id="usageCalibrationUnit" aria-label="厂商用量单位" required>
+            <option value="">选择单位</option>
+            <option value="GB">GB（10⁹ 字节）</option>
+            <option value="GiB">GiB（2³⁰ 字节）</option>
+          </select>
+        </div>
+      </div>
+      <p class="calibration-note">保存后以此数值为起点，继续累计新流量。本期重置时自动结束。</p>
+      <p class="calibration-note" id="usageCalibrationActive" hidden></p>
+      <p class="calibration-error" id="usageCalibrationError" role="alert" hidden></p>
+      <div class="modal-actions calibration-actions">
+        <button class="btn-secondary calibration-revoke" id="btnRevokeUsageCalibration" type="button" onclick="applyUsageCalibration({ operation: 'clear' })" hidden>撤销已生效的校准</button>
+        <button class="btn-secondary" id="btnCancelUsageCalibration" type="button" onclick="document.getElementById('usageCalibrationDialog').close()">取消</button>
+        <button class="btn-primary" id="btnApplyUsageCalibration" type="submit">应用校准</button>
+      </div>
+    </form>
+  </dialog>
 
   <script>
     const GB = 1024 * 1024 * 1024;
@@ -1216,7 +1319,7 @@
       return result;
     }
 
-    const SWR_CACHE_KEY = "nf_overview_cache_v3";
+    const SWR_CACHE_KEY = "nf_overview_cache_v4";
 
     function loadCachedOverview() {
       try {
@@ -1359,6 +1462,59 @@
     }
 
     // 单节点重试逻辑
+    async function fetchNodeTraffic(client, nodeId, historyTimeout, recentTimeout) {
+      let rawRecordsList = [];
+      let recFetchError = null;
+      try {
+        const response = await fetchWithTimeout(
+          "/api/records/load?uuid=" + encodeURIComponent(nodeId) + "&load_type=network&hours=720",
+          { cache: "no-store" }, historyTimeout
+        );
+        if (response.ok) {
+          const payload = await response.json();
+          const records = (payload.data && payload.data.records) || payload.records;
+          if (Array.isArray(records)) rawRecordsList = records;
+        } else {
+          recFetchError = "HTTP " + response.status + ": " + response.statusText;
+        }
+      } catch (error) {
+        recFetchError = error.message || String(error);
+      }
+
+      let netTotalUp = readNetworkCounter(client.net_total_up);
+      let netTotalDown = readNetworkCounter(client.net_total_down);
+      let liveSampleAt = null;
+      let hasLiveSample = false;
+      // Read the live tail after the history to avoid interpreting an older
+      // live counter as a reset at the last history sample.
+      try {
+        const response = await fetchWithTimeout("/api/recent/" + encodeURIComponent(nodeId), { cache: "no-store" }, recentTimeout);
+        if (response.ok) {
+          const payload = await response.json();
+          const recent = Array.isArray(payload.data) ? payload.data : (Array.isArray(payload) ? payload : []);
+          const latest = recent[recent.length - 1];
+          if (latest) {
+            const network = latest.network || {};
+            const up = readNetworkCounter(latest.net_total_up, readNetworkCounter(network.totalUp ?? network.total_up));
+            const down = readNetworkCounter(latest.net_total_down, readNetworkCounter(network.totalDown ?? network.total_down));
+            if (up !== null) netTotalUp = up;
+            if (down !== null) netTotalDown = down;
+            hasLiveSample = up !== null && down !== null;
+            const sampledAt = Date.parse(latest.updated_at || latest.time || "");
+            if (Number.isFinite(sampledAt)) liveSampleAt = sampledAt;
+          }
+        }
+      } catch (error) {}
+
+      const now = new Date();
+      const latestBucket = Date.parse(rawRecordsList[rawRecordsList.length - 1]?.time || "");
+      const liveIsOlder = liveSampleAt !== null && Number.isFinite(latestBucket) && liveSampleAt < latestBucket;
+      const dailyHistory = rawRecordsList.length > 0
+        ? aggregateDailyFromRecords(rawRecordsList, liveIsOlder ? null : netTotalUp, liveIsOlder ? null : netTotalDown, now, state.timezoneOffset)
+        : [];
+      return { netTotalUp, netTotalDown, liveSampleAt, hasLiveSample, dailyHistory, rawRecordsList, recFetchError };
+    }
+
     async function retrySingleNode(nodeId, shouldReRender = true) {
       const btn = document.getElementById(`btn-retry-${nodeId}`);
       if (btn) {
@@ -1371,45 +1527,8 @@
         client = (state.rawNodes || []).find((n) => n.node_id === nodeId) || { uuid: nodeId };
       }
 
-      let netTotalUp = readNetworkCounter(client.net_total_up);
-      let netTotalDown = readNetworkCounter(client.net_total_down);
-      let dailyHistory = [];
-      let recFetchError = null;
-      let rawRecordsList = [];
-
-      try {
-        const recentRes = await fetchWithTimeout(`/api/recent/${encodeURIComponent(nodeId)}`, { cache: "no-store" }, 6000);
-        if (recentRes.ok) {
-          const recentJson = await recentRes.json();
-          const recList = (recentJson.data && Array.isArray(recentJson.data)) ? recentJson.data : (Array.isArray(recentJson) ? recentJson : []);
-          if (recList.length > 0) {
-            const latest = recList[recList.length - 1];
-            if (latest.network) {
-              netTotalUp = readNetworkCounter(latest.network.totalUp ?? latest.network.total_up, netTotalUp);
-              netTotalDown = readNetworkCounter(latest.network.totalDown ?? latest.network.total_down, netTotalDown);
-            }
-            netTotalUp = readNetworkCounter(latest.net_total_up, netTotalUp);
-            netTotalDown = readNetworkCounter(latest.net_total_down, netTotalDown);
-          }
-        }
-      } catch (e) {}
-
-      try {
-        const recRes = await fetchWithTimeout(`/api/records/load?uuid=${encodeURIComponent(nodeId)}&load_type=network&hours=720`, { cache: "no-store" }, 15000);
-        if (recRes.ok) {
-          const recJson = await recRes.json();
-          const recList = (recJson.data && recJson.data.records) || recJson.records || [];
-          if (Array.isArray(recList) && recList.length > 0) {
-            rawRecordsList = recList;
-            const tzOffset = (state.timezoneOffset !== undefined) ? state.timezoneOffset : 8;
-            dailyHistory = aggregateDailyFromRecords(recList, netTotalUp, netTotalDown, new Date(), tzOffset);
-          }
-        } else {
-          recFetchError = `HTTP ${recRes.status}: ${recRes.statusText}`;
-        }
-      } catch (err) {
-        recFetchError = err.message || String(err);
-      }
+      const { netTotalUp, netTotalDown, liveSampleAt, hasLiveSample, dailyHistory, rawRecordsList, recFetchError } =
+        await fetchNodeTraffic(client, nodeId, 15000, 6000);
 
       const nodeName = client.name || client.node_name || nodeId;
       state.rawRecordsMap[nodeId] = {
@@ -1417,6 +1536,8 @@
         uuid: nodeId,
         net_total_up: netTotalUp,
         net_total_down: netTotalDown,
+        live_sample_at: liveSampleAt,
+        has_live_sample: hasLiveSample,
         records_count: rawRecordsList.length,
         records: rawRecordsList,
         daily_history: dailyHistory,
@@ -1442,7 +1563,7 @@
         const res = await fetchWithTimeout("/api/plugin/net-forecast/overview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ clients: [enrichedClient] })
+          body: JSON.stringify({ clients: [enrichedClient], raw_records_map: { [nodeId]: state.rawRecordsMap[nodeId] } })
         }, 10000);
 
         if (res.ok) {
@@ -1606,54 +1727,17 @@
 
         // 4. 步骤 2：分批并发拉取各节点的实时上报状态 (/api/recent/:uuid) 与 30 天真实历史打点 (/api/records/load)
         const clientsWithHistory = await mapConcurrent(coreClients, 4, async (client) => {
-          let netTotalUp = readNetworkCounter(client.net_total_up);
-          let netTotalDown = readNetworkCounter(client.net_total_down);
-          let dailyHistory = [];
           const nodeName = client.name || client.uuid || "未知节点";
-          let recFetchError = null;
-
-          // 优先从 /api/recent/:uuid 提取内存中最新的实时流量累计
-          try {
-            const recentRes = await fetchWithTimeout(`/api/recent/${encodeURIComponent(client.uuid)}`, { cache: "no-store" }, 5000);
-            if (recentRes.ok) {
-              const recentJson = await recentRes.json();
-              const recList = (recentJson.data && Array.isArray(recentJson.data)) ? recentJson.data : (Array.isArray(recentJson) ? recentJson : []);
-              if (recList.length > 0) {
-                const latest = recList[recList.length - 1];
-                if (latest.network) {
-                  netTotalUp = readNetworkCounter(latest.network.totalUp ?? latest.network.total_up, netTotalUp);
-                  netTotalDown = readNetworkCounter(latest.network.totalDown ?? latest.network.total_down, netTotalDown);
-                }
-                netTotalUp = readNetworkCounter(latest.net_total_up, netTotalUp);
-                netTotalDown = readNetworkCounter(latest.net_total_down, netTotalDown);
-              }
-            }
-          } catch (e) {}
-
-          // 核心历史数据读取：拉取 30 天 (720h) 真实网络时序打点
-          let rawRecordsList = [];
-          try {
-            const recRes = await fetchWithTimeout(`/api/records/load?uuid=${encodeURIComponent(client.uuid)}&load_type=network&hours=720`, { cache: "no-store" }, 8000);
-            if (recRes.ok) {
-              const recJson = await recRes.json();
-              const recList = (recJson.data && recJson.data.records) || recJson.records || [];
-              if (Array.isArray(recList) && recList.length > 0) {
-                rawRecordsList = recList;
-                const tzOffset = (state.timezoneOffset !== undefined) ? state.timezoneOffset : 8;
-                dailyHistory = aggregateDailyFromRecords(recList, netTotalUp, netTotalDown, new Date(), tzOffset);
-              }
-            } else {
-              recFetchError = `HTTP ${recRes.status}: ${recRes.statusText}`;
-            }
-          } catch (err) {
-            recFetchError = err.message || String(err);
-          }
+          const { netTotalUp, netTotalDown, liveSampleAt, hasLiveSample, dailyHistory, rawRecordsList, recFetchError } =
+            await fetchNodeTraffic(client, client.uuid, 8000, 5000);
 
           state.rawRecordsMap[client.uuid] = {
             name: nodeName,
             uuid: client.uuid,
             net_total_up: netTotalUp,
             net_total_down: netTotalDown,
+            live_sample_at: liveSampleAt,
+            has_live_sample: hasLiveSample,
             records_count: rawRecordsList.length,
             records: rawRecordsList,
             daily_history: dailyHistory,
@@ -1874,9 +1958,9 @@
             <div class="node-kpi-item">
               <div class="kpi-title">
                 <span>当月已用计费流量</span>
-                <span style="color:var(--cumulative);">● 累计</span>
+                <span style="color:var(--cumulative);">● ${node.calibration ? "厂商校准" : "累计"}</span>
               </div>
-              <div class="kpi-number">${node.cumulative.billable_formatted}</div>
+              <div class="kpi-number">${node.calibration ? formatBytes(node.cumulative.billable_bytes).replace(/([KMGTPE])B$/, "$1iB") : node.cumulative.billable_formatted}</div>
               <div class="kpi-detail">物理入站: ${node.cumulative.in_formatted} | 物理出站: ${node.cumulative.out_formatted}</div>
             </div>
 
@@ -2263,7 +2347,7 @@
               <div class="tooltip-row"><span>${totLabel}</span> <span>${formatBytes(it.total_bytes)}</span></div>
               <div class="tooltip-row" style="border-top:1px dashed rgba(255,255,255,0.15); padding-top:4px; margin-top:5px;">
                 <span style="color:var(--cumulative);">● 计费累计:</span>
-                <strong style="color:var(--cumulative);">${formatBytes(it.cumulative_billable)}</strong>
+                <strong style="color:var(--cumulative);">${it.cumulative_billable == null ? "—" : formatBytes(it.cumulative_billable)}</strong>
               </div>
             `;
           }
@@ -2328,6 +2412,105 @@
     function closeNodeModal() {
       document.getElementById("nodeConfigModal").style.display = "none";
       state.editingNodeId = null;
+    }
+
+    function openUsageCalibration() {
+      const node = state.rawNodes.find((item) => item.node_id === state.editingNodeId);
+      if (!node) return;
+
+      const dialog = document.getElementById("usageCalibrationDialog");
+      const timezone = state.timezoneOffset;
+      dialog.returnValue = "";
+      dialog.querySelector("form").reset();
+      document.getElementById("usageCalibrationNode").textContent = node.node_name || node.node_id;
+      document.getElementById("usageCalibrationCurrent").textContent = formatBytes(node.cumulative.billable_bytes).replace(/([KMGTPE])B$/, "$1iB");
+      document.getElementById("usageCalibrationReset").textContent = node.cycle?.cycleEnd
+        ? `${node.cycle.cycleEnd} 00:00（UTC${timezone >= 0 ? "+" : ""}${timezone}）`
+        : node.reset_day_desc || "—";
+      const active = document.getElementById("usageCalibrationActive");
+      active.hidden = !node.calibration;
+      if (node.calibration) {
+        const bytes = node.calibration.used_bytes;
+        const decimalGB = (bytes / 1e9).toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+        const binaryGiB = (bytes / GB).toLocaleString("zh-CN", { maximumFractionDigits: 6 });
+        active.textContent = `本期校准锚点 ${decimalGB} GB（${binaryGiB} GiB）。`;
+      }
+      document.getElementById("btnRevokeUsageCalibration").hidden = !node.calibration;
+      showUsageCalibrationError("");
+      document.getElementById("nodeConfigModal").style.display = "none";
+      dialog.showModal();
+    }
+
+    function onUsageCalibrationCancel(event) {
+      if (document.getElementById("btnApplyUsageCalibration").disabled) event.preventDefault();
+    }
+
+    function onUsageCalibrationClose() {
+      const dialog = document.getElementById("usageCalibrationDialog");
+      if (dialog.returnValue !== "saved" && state.editingNodeId) {
+        document.getElementById("nodeConfigModal").style.display = "flex";
+        document.getElementById("btnOpenUsageCalibration").focus();
+      }
+    }
+
+    function showUsageCalibrationError(message) {
+      const errorElement = document.getElementById("usageCalibrationError");
+      errorElement.textContent = message;
+      errorElement.hidden = !message;
+    }
+
+    function saveUsageCalibration(event) {
+      event.preventDefault();
+      const value = document.getElementById("usageCalibrationValue").valueAsNumber;
+      const unit = document.getElementById("usageCalibrationUnit").value;
+      if (!Number.isFinite(value) || value < 0 || (unit !== "GB" && unit !== "GiB")) {
+        showUsageCalibrationError("请输入非负用量并选择厂商单位。");
+        return;
+      }
+      const usedBytes = Math.round(value * (unit === "GB" ? 1e9 : GB));
+      if (!Number.isSafeInteger(usedBytes)) {
+        showUsageCalibrationError("输入的用量超出支持范围。");
+        return;
+      }
+      return applyUsageCalibration({ used_bytes: usedBytes });
+    }
+
+    async function applyUsageCalibration(update) {
+      const uuid = state.editingNodeId;
+      const dialog = document.getElementById("usageCalibrationDialog");
+      const applyButton = document.getElementById("btnApplyUsageCalibration");
+      if (!uuid || !dialog.open || applyButton.disabled) return;
+
+      const clear = update.operation === "clear";
+      const actionButton = clear ? document.getElementById("btnRevokeUsageCalibration") : applyButton;
+      const actionLabel = actionButton.textContent;
+      const controls = dialog.querySelectorAll("input, select, button");
+      controls.forEach((control) => { control.disabled = true; });
+      showUsageCalibrationError("");
+      try {
+        if (!clear) {
+          actionButton.textContent = "正在同步采样…";
+          await retrySingleNode(uuid, false);
+        }
+        actionButton.textContent = clear ? "正在撤销…" : "正在应用校准…";
+        const response = await fetchWithTimeout("/api/plugin/net-forecast/calibration", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ uuid, ...update })
+        }, 20000);
+        const result = await response.json().catch(() => null);
+        if (!response.ok || !result?.ok) {
+          throw new Error(result?.error || "无法保存校准，请重试。");
+        }
+        dialog.close("saved");
+        closeNodeModal();
+        await loadAllNodes(true);
+      } catch (error) {
+        showUsageCalibrationError(error instanceof Error ? error.message : "无法保存校准，请重试。");
+      } finally {
+        actionButton.textContent = actionLabel;
+        controls.forEach((control) => { control.disabled = false; });
+      }
     }
 
     /**

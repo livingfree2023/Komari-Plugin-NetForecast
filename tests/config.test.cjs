@@ -4,6 +4,8 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const source = fs.readFileSync(require('node:path').join(__dirname, '../script.js'), 'utf8');
 
+const admin = { role: 'admin', principal: { type: 'user', user_uuid: 'admin-test' } };
+
 async function boot(config, options = {}) {
   const routes = new Map();
   const crons = [];
@@ -34,14 +36,14 @@ async function boot(config, options = {}) {
 
 test('delayed host config controls cron, widget and overview reset day including UTC zero', async () => {
   const config = { default_reset_day: 22, warning_threshold: 75, timezone_offset: 0, enable_floating_widget: false, auto_collect_cron: '*/7 * * * *' };
-  const app = await boot(config);
+  const app = await boot(config, { call: async method => method === 'admin:listClients' ? [{ uuid: 'test', name: 'test', traffic_limit: 1000 }] : {} });
   let settings;
   await app.routes.get('GET /api/plugin/net-forecast/config')({}, { setHeader() {}, end: body => { settings = JSON.parse(body); } });
   assert.deepEqual(settings.config, config);
   assert.equal(app.crons[0].expr, '*/7 * * * *');
   assert.equal(app.injections.length, 0);
   let result;
-  await app.routes.get('POST /api/plugin/net-forecast/overview')({ body: JSON.stringify({ clients: [{ uuid: 'test', name: 'test', traffic_limit: 1000 }] }) }, {
+  await app.routes.get('POST /api/plugin/net-forecast/overview')({ context: admin, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clients: [{ uuid: 'test', name: 'test', traffic_limit: 1000 }] }) }, {
     setHeader() {}, end: body => { result = JSON.parse(body); },
   });
   assert.equal(result.ok, true);
@@ -70,7 +72,6 @@ function fixedClock(value) {
   };
 }
 
-const admin = { role: 'admin', principal: { type: 'user', user_uuid: 'admin-test' } };
 async function route(app, name, body, context = admin, headers = { 'content-type': 'application/json' }) {
   let result;
   const response = { setHeader() {}, end(value) { result = JSON.parse(value); } };
@@ -99,12 +100,13 @@ test('trusted refinement repairs old break once and persists across a restart an
   let probes = 0;
   const call = async method => {
     if (method === 'public:getRecordsByUUID') { probes++; return { records: fine }; }
+    if (method === 'admin:listClients') return [{ uuid }];
     return {};
   };
   const runtime = await boot(config, { disk, call, Date: fixedClock('2026-12-01T06:40:00Z') });
   const overview = 'POST /api/plugin/net-forecast/overview';
   const [, raw] = await route(runtime, overview, body, {});
-  assert.equal(raw.nodes[0].cumulative.billable_bytes, down + up);
+  assert.equal(raw.nodes[0].cumulative.billable_bytes, 0, 'anonymous history must be ignored');
   assert.equal(probes, 0);
   const [, corrected] = await route(runtime, overview, body);
   assert.equal(corrected.nodes[0].cumulative.billable_bytes, 6500);
@@ -196,14 +198,14 @@ test('host config rejection fails initialization instead of silently using defau
 });
 
 test('overview preserves synced usage without adding the same live increment twice', async () => {
-  const { routes } = await boot({ timezone_offset: 0 });
-  const handler = routes.get('POST /api/plugin/net-forecast/overview');
   const client = { uuid: 'synced', traffic_limit: 10000 };
+  const { routes } = await boot({ timezone_offset: 0 }, { call: async method => method === 'admin:listClients' ? [{ ...client }] : {} });
+  const handler = routes.get('POST /api/plugin/net-forecast/overview');
   const today = new Date().toISOString().slice(0, 10);
 
   async function sync(update) {
     let response;
-    await handler({ body: JSON.stringify({ clients: [{ ...client, ...update }] }) }, {
+    await handler({ context: admin, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clients: [{ ...client, ...update }] }) }, {
       setHeader() {}, end: body => { response = JSON.parse(body); },
     });
     assert.equal(response.ok, true);
@@ -215,4 +217,50 @@ test('overview preserves synced usage without adding the same live increment twi
   assert.equal(await sync({ net_total_down: 1020, net_total_up: 2030, daily_history: [daily] }), 50);
   assert.equal(await sync({ net_in: 400, net_out: 500, fetch_failed: true, daily_history: [] }), 50);
   assert.equal(await sync({ net_total_down: 1022, net_total_up: 2033 }), 55);
+});
+
+test('anonymous callers cannot poison overview, read diagnostics or edit quotas', async () => {
+  const core = { uuid: 'real-node', name: 'Real Node', token: 'SECRET_TOKEN_123', ipv4: '203.0.113.9', traffic_limit: 1000 };
+  const edits = [];
+  const call = async (method, payload) => {
+    if (method === 'admin:listClients') return [{ ...core }];
+    if (method === 'admin:editClient') { edits.push(payload); return {}; }
+    return {};
+  };
+  const runtime = await boot({ timezone_offset: 8 }, { call });
+  const overview = 'POST /api/plugin/net-forecast/overview';
+  const evil = '<img src=x onerror=alert(1)>';
+  const poison = { clients: [{ uuid: 'real-node', name: evil, traffic_limit: 1 }, { uuid: 'fake', name: evil }] };
+  // 匿名 JSON / 匿名 text/plain 投毒均被忽略
+  const [, anon] = await route(runtime, overview, poison, {});
+  const [, plain] = await route(runtime, overview, poison, admin, { 'content-type': 'text/plain' });
+  for (const res of [anon, plain]) {
+    assert.equal(res.nodes.length, 1);
+    assert.equal(res.nodes[0].node_name, 'Real Node');
+    assert.equal(res.nodes[0].traffic_limit_bytes, 1000);
+  }
+  // 管理员上报也不能改写节点身份字段或注入未知节点
+  const [, adm] = await route(runtime, overview, poison);
+  assert.equal(adm.nodes.length, 1);
+  assert.equal(adm.nodes[0].node_name, 'Real Node');
+  const [, cached] = await route(runtime, 'GET /api/plugin/net-forecast/overview', undefined, {});
+  assert.ok(!JSON.stringify(cached).includes('onerror'));
+
+  for (const path of ['export.json', 'debug.json', 'debug']) {
+    const [status, body] = await route(runtime, 'GET /api/plugin/net-forecast/' + path, undefined, {});
+    assert.equal(status, 403);
+    assert.ok(!JSON.stringify(body).includes('SECRET_TOKEN_123'));
+  }
+  const [okStatus, dump] = await route(runtime, 'GET /api/plugin/net-forecast/debug.json');
+  assert.equal(okStatus, 200);
+  assert.ok(!JSON.stringify(dump).includes('SECRET_TOKEN_123'), 'admin diagnostics must not include agent tokens');
+
+  const quota = 'POST /api/plugin/net-forecast/update-quota';
+  const update = { uuid: 'real-node', traffic_limit: 5, traffic_limit_type: 'sum' };
+  assert.equal((await route(runtime, quota, update, {}))[0], 403);
+  assert.equal((await route(runtime, quota, update, admin, { 'content-type': 'text/plain' }))[0], 415);
+  assert.equal((await route(runtime, quota, { ...update, uuid: 'fake' }))[0], 404);
+  assert.equal(edits.length, 0);
+  assert.equal((await route(runtime, quota, update))[0], 200);
+  assert.equal(edits.length, 1);
 });

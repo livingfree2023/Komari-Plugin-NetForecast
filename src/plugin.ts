@@ -22,6 +22,45 @@ function adminUser(req: PluginRequest): string | undefined {
   return req.context?.role === "admin" && principal?.type === "user" ? principal.user_uuid || undefined : undefined;
 }
 
+function isJsonRequest(req: PluginRequest): boolean {
+  const contentType = Object.entries(req.headers || {}).find(([name]) => name.toLowerCase() === "content-type")?.[1];
+  const mediaType = Array.isArray(contentType) ? contentType[0] : contentType;
+  return mediaType?.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
+const SAFE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** 前端上报的节点只可补充时序历史；节点身份、名称、限额等字段一律以 Komari 核心为准（防存储型 XSS / 数据投毒） */
+function mergeSuppliedClients(core: NodeCoreConfig[], supplied: unknown): NodeCoreConfig[] {
+  const byId = new Map<string, any>();
+  (Array.isArray(supplied) ? supplied : []).forEach((c: any) => {
+    if (c && typeof c === "object" && typeof c.uuid === "string") byId.set(c.uuid, c);
+  });
+  const ids = byId.size ? new Set(byId.keys()) : null;
+  return core.filter(c => !ids || ids.has(c.uuid)).map(c => {
+    const s = byId.get(c.uuid);
+    if (!s) return c;
+    const merged: any = { ...c };
+    if (Array.isArray(s.daily_history)) {
+      merged.daily_history = s.daily_history
+        .filter((row: any) => row && typeof row.date === "string" && SAFE_DATE_RE.test(row.date))
+        .map((row: any) => {
+          const out: any = { date: row.date };
+          for (const [k, v] of Object.entries(row)) {
+            if (k !== "date" && ((typeof v === "number" && Number.isFinite(v)) || typeof v === "boolean")) out[k] = v;
+          }
+          return out;
+        });
+    }
+    if (s.fetch_failed === true) merged.fetch_failed = true;
+    if (typeof s.fetch_error === "string") merged.fetch_error = s.fetch_error.slice(0, 200);
+    for (const k of ["net_total_up", "net_total_down"]) {
+      if (typeof s[k] === "number" && Number.isFinite(s[k]) && s[k] >= 0) merged[k] = s[k];
+    }
+    return merged;
+  });
+}
+
 function hasFreshLiveCounters(raw: RawHistory, now: number): boolean {
   if (raw.has_live_sample === false || typeof raw.net_total_down !== "number" || !Number.isFinite(raw.net_total_down) || raw.net_total_down < 0
       || typeof raw.net_total_up !== "number" || !Number.isFinite(raw.net_total_up) || raw.net_total_up < 0) return false;
@@ -169,11 +208,13 @@ export default definePlugin({
     const handleOverview: RouteHandler = async (req, res) => {
       try {
         const config = await getPluginConfig();
-        const body = req.body ? parseBody(req.body) : {};
-        const clients = await fetchCoreClients(body.clients);
+        // 安全：匿名/非 JSON 请求的 body 一律丢弃（等同 GET）
+        const editor = adminUser(req);
+        const body = editor && req.body && isJsonRequest(req) ? parseBody(req.body) : {};
+        let clients = await fetchCoreClients();
+        if (Array.isArray(body.clients) && body.clients.length) clients = mergeSuppliedClients(clients, body.clients);
         const now = new Date();
         const tzOffset = config.timezone_offset;
-        const editor = adminUser(req);
         const rawByNode: Record<string, RawHistory | undefined> = body.raw_records_map || {};
         if (editor) {
           const candidates = clients.filter(client => {
@@ -302,19 +343,38 @@ export default definePlugin({
 
     // 2. 节点限额与计费类型修改：直接回写至 Komari 核心数据库，插件自身不落盘缓存
     server.route("POST", "/api/plugin/net-forecast/update-quota", async (req, res) => {
+      // 安全：仅限已登录 Komari 管理员，且仅接受 JSON（防 CSRF）
+      if (!adminUser(req)) {
+        jsonResponse(res, { ok: false, error: "需要 Komari 管理员登录" }, 403);
+        return;
+      }
+      if (!isJsonRequest(req)) {
+        jsonResponse(res, { ok: false, error: "需要 application/json 请求格式" }, 415);
+        return;
+      }
       try {
         const data = parseBody(req.body);
         const uuid = data.uuid || data.node_id;
-        if (!uuid) {
-          res.statusCode = 400;
-          jsonResponse(res, { ok: false, error: "Missing uuid" });
+        if (typeof uuid !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(uuid)) {
+          jsonResponse(res, { ok: false, error: "Missing uuid" }, 400);
+          return;
+        }
+        const limit = Math.round(Number(data.traffic_limit));
+        const type = String(data.traffic_limit_type || "sum").toLowerCase();
+        if (!Number.isSafeInteger(limit) || limit < 0 || !["sum", "max", "min", "up", "down", "upload", "download"].includes(type)) {
+          jsonResponse(res, { ok: false, error: "限额参数无效" }, 400);
+          return;
+        }
+        const known = await fetchCoreClients();
+        if (!known.some(c => c.uuid === uuid)) {
+          jsonResponse(res, { ok: false, error: "找不到该节点" }, 404);
           return;
         }
 
         const editPayload = {
           uuid: uuid,
-          traffic_limit: Number(data.traffic_limit) >= 0 ? Number(data.traffic_limit) : 0,
-          traffic_limit_type: data.traffic_limit_type || "sum",
+          traffic_limit: limit,
+          traffic_limit_type: type,
         };
 
         // 直接调用 Komari 核心 RPC 写入数据库

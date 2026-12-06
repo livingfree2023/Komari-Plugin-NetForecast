@@ -2129,6 +2129,17 @@ const WIDGET_BODY_HTML = `<script>
     }
   }
 
+  // HTML 转义（零反斜杠：仅使用 split/join，禁止正则）
+  function nfEsc(v) {
+    if (v === null || v === undefined) return "";
+    return String(v).split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;")
+      .split('"').join("&quot;").split("'").join("&#39;").split(String.fromCharCode(96)).join("&#96;");
+  }
+  function nfNum(v) {
+    var x = Number(v);
+    return isFinite(x) ? x : 0;
+  }
+
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 B";
     var k = 1024;
@@ -2502,11 +2513,11 @@ const WIDGET_BODY_HTML = `<script>
       var status = n.status || "NO_QUOTA";
       var usedBytes = (n.cumulative && n.cumulative.billable_bytes) || 0;
       var quotaBytes = n.traffic_limit_bytes || 0;
-      var dailyAvg = (n.daily_avg && n.daily_avg.billable_formatted) || "0 B";
-      var daysRemaining = (n.cycle && n.cycle.daysRemaining !== undefined) ? n.cycle.daysRemaining : 0;
-      var resetDay = n.traffic_reset_day || 1;
+      var dailyAvg = nfEsc((n.daily_avg && n.daily_avg.billable_formatted) || "0 B");
+      var daysRemaining = nfNum((n.cycle && n.cycle.daysRemaining !== undefined) ? n.cycle.daysRemaining : 0);
+      var resetDay = nfNum(n.traffic_reset_day || 1);
 
-      var mode = (n.traffic_limit_type || "sum").toUpperCase();
+      var mode = nfEsc(String(n.traffic_limit_type || "sum").toUpperCase());
 
       var badgeClass = "safe";
       var badgeText = isEn ? "Safe" : "正常";
@@ -2549,12 +2560,12 @@ const WIDGET_BODY_HTML = `<script>
       var metaSpeed = (isEn ? "Rate: " : "均速 ") + '<strong>' + dailyAvg + '/d</strong>';
       var metaReset = (isEn ? "Reset: " : "重置 ") + resetDay + (isEn ? "th (" + daysRemaining + "d)" : "日 (余" + daysRemaining + "天)");
 
-      var pctText = (hasQuota && quotaBytes > 0) ? (Math.round((n.usage_ratio || 0) * 100) + "%") : (isEn ? "Uncapped" : "免额");
+      var pctText = (hasQuota && quotaBytes > 0) ? (Math.round(nfNum(n.usage_ratio) * 100) + "%") : (isEn ? "Uncapped" : "免额");
 
-      html += '<div class="nf-node-card" data-node-id="' + (n.node_id || '') + '" title="' + (isEn ? "Click to view instance details" : "点击跳转至节点详情页") + '">' +
+      html += '<div class="nf-node-card" data-node-id="' + nfEsc(n.node_id || '') + '" title="' + (isEn ? "Click to view instance details" : "点击跳转至节点详情页") + '">' +
         '<div class="nf-row-head">' +
           '<div class="nf-node-name-wrap">' +
-            '<span class="nf-node-name">' + (n.node_name || n.node_id) + '</span>' +
+            '<span class="nf-node-name">' + nfEsc(n.node_name || n.node_id) + '</span>' +
             '<span class="nf-node-jump">↗</span>' +
             '<span class="nf-mode-badge">' + mode + '</span>' +
           '</div>' +
@@ -2794,6 +2805,55 @@ async function load() {
       && typeof principal.user_uuid === "string" && principal.user_uuid ? principal.user_uuid : null;
   }
 
+  // 仅接受 JSON 请求体，阻断跨站表单（text/plain、form-urlencoded）伪造写入
+  function isJsonRequest(req) {
+    const headers = req.headers || {};
+    return /^application\/json(?:\s*;|$)/i.test(String(headers["content-type"] || headers["Content-Type"] || ""));
+  }
+
+  // 诊断数据中绝不输出节点 Agent 通信密钥
+  const SENSITIVE_CLIENT_KEYS = ["token", "agent_token", "secret", "password"];
+  function redactClient(c) {
+    if (!c || typeof c !== "object") return c;
+    const copy = Object.assign({}, c);
+    SENSITIVE_CLIENT_KEYS.forEach((k) => { if (k in copy) delete copy[k]; });
+    return copy;
+  }
+
+  // 前端上报的节点数据只可补充时序历史；节点身份、名称、限额等字段一律以 Komari 核心为准
+  const SAFE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  function sanitizeDailyHistory(rows) {
+    if (!Array.isArray(rows)) return undefined;
+    return rows.filter(row => row && typeof row.date === "string" && SAFE_DATE_RE.test(row.date)).map(row => {
+      const out = { date: row.date };
+      Object.keys(row).forEach((k) => {
+        if (k !== "date" && typeof row[k] === "number" && Number.isFinite(row[k])) out[k] = row[k];
+        else if (typeof row[k] === "boolean") out[k] = row[k];
+      });
+      return out;
+    });
+  }
+  function mergeSuppliedClients(coreClients, supplied) {
+    const byId = new Map();
+    (Array.isArray(supplied) ? supplied : []).forEach((c) => {
+      if (c && typeof c === "object" && typeof c.uuid === "string") byId.set(c.uuid, c);
+    });
+    const ids = byId.size > 0 ? new Set(byId.keys()) : null;
+    return coreClients.filter(c => !ids || ids.has(c.uuid)).map((c) => {
+      const s = byId.get(c.uuid);
+      if (!s) return c;
+      const merged = Object.assign({}, c);
+      const daily = sanitizeDailyHistory(s.daily_history);
+      if (daily) merged.daily_history = daily;
+      if (s.fetch_failed === true) merged.fetch_failed = true;
+      if (typeof s.fetch_error === "string") merged.fetch_error = s.fetch_error.slice(0, 200);
+      ["net_total_up", "net_total_down"].forEach((k) => {
+        if (typeof s[k] === "number" && Number.isFinite(s[k]) && s[k] >= 0) merged[k] = s[k];
+      });
+      return merged;
+    });
+  }
+
   async function refineCounterBreaks(uuid, now) {
     if (!server.call) return;
     if (refining.has(uuid)) return refining.get(uuid);
@@ -2852,7 +2912,9 @@ async function load() {
     try {
       const config = await getConfig();
       const tzOffset = config.timezone_offset !== undefined && !isNaN(config.timezone_offset) ? Number(config.timezone_offset) : 8;
-      const body = req.body ? parseBody(req.body) : {};
+      // 安全：匿名/非 JSON 请求的 body 一律丢弃（等同 GET），防止匿名用户投毒快照与持久化存储（存储型 XSS）
+      const editor = adminUser(req);
+      const body = (editor && req.body && isJsonRequest(req)) ? parseBody(req.body) : {};
 
       // 1. 若为只读 GET 请求（或未传 clients 的空请求），且当前内存中已存在完整的全局快照，直接复用秒级响应（数据 100% 对齐，0 次计算开销）
       if ((!body.clients || body.clients.length === 0) && lastSnapshotUpdateTime > 0 && latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && latestDebugSnapshot.nodes && latestDebugSnapshot.nodes.length > 0) {
@@ -2875,14 +2937,15 @@ async function load() {
         return;
       }
 
-      let clients = await fetchCoreClients(body.clients);
-
+      let clients = await fetchCoreClients();
       if (!clients) {
         clients = [];
       }
+      if (Array.isArray(body.clients) && body.clients.length > 0) {
+        clients = mergeSuppliedClients(clients, body.clients);
+      }
 
       const now = new Date();
-      const editor = adminUser(req);
       const rawByNode = body.raw_records_map || {};
       if (editor) {
         const candidates = clients.filter(c => {
@@ -2956,7 +3019,7 @@ async function load() {
               traffic_storage_keys: Object.keys(storage.trafficCache || {}),
               traffic_storage_records: storage.trafficCache || {},
               clients_count: clients.length,
-              clients: clients
+              clients: clients.map(redactClient)
             },
             nodes: list,
             raw_records_map: Object.assign({}, latestDebugSnapshot.raw_records_map || {}, body.raw_records_map || {})
@@ -2981,7 +3044,7 @@ async function load() {
             traffic_storage_keys: Object.keys(storage.trafficCache || {}),
             traffic_storage_records: storage.trafficCache || {},
             clients_count: clients.length,
-            clients: clients
+            clients: clients.map(redactClient)
           },
           nodes: list,
           raw_records_map: body.raw_records_map || {}
@@ -3008,11 +3071,17 @@ async function load() {
 
   // 诊断数据导出静态接口（直接响应纯文本 JSON，3分钟内存缓存，单次请求 <1ms，彻底免疫 DoS）
   const handleExportJson = async (req, res) => {
+    // 安全：诊断数据包含节点 IP 等敏感信息，仅限 Komari 管理员登录访问
+    if (!adminUser(req)) {
+      res.setHeader("Cache-Control", "no-store");
+      sendJSON(res, { ok: false, error: "需要 Komari 管理员登录" }, 403);
+      return;
+    }
     try {
       const now = Date.now();
       // 1. 若内存快照有效（3 分钟内），直接从内存返回（耗时 < 1ms，0 次数据库查询，彻底免疫 DoS 攻击）
       if (latestDebugSnapshot && (now - lastSnapshotUpdateTime < SNAPSHOT_CACHE_TTL_MS)) {
-        res.setHeader("Cache-Control", "public, max-age=60");
+        res.setHeader("Cache-Control", "private, no-store");
         const ageSeconds = Math.round((now - lastSnapshotUpdateTime) / 1000);
         const copy = Object.assign({}, latestDebugSnapshot);
         copy.meta = Object.assign({}, copy.meta, {
@@ -3025,7 +3094,7 @@ async function load() {
 
       // 2. 若快照正在刷新或已存在快照且仍处于 60 秒节流窗口内，直接返回既有快照防击穿
       if (isRefreshingSnapshot && latestDebugSnapshot) {
-        res.setHeader("Cache-Control", "public, max-age=60");
+        res.setHeader("Cache-Control", "private, no-store");
         sendJSON(res, latestDebugSnapshot, 200);
         return;
       }
@@ -3060,7 +3129,7 @@ async function load() {
             traffic_storage_keys: Object.keys(storage.trafficCache || {}),
             traffic_storage_records: storage.trafficCache || {},
             clients_count: clients.length,
-            clients: clients
+            clients: clients.map(redactClient)
           },
           nodes: list,
           raw_records_map: latestDebugSnapshot ? (latestDebugSnapshot.raw_records_map || {}) : {}
@@ -3070,7 +3139,7 @@ async function load() {
         isRefreshingSnapshot = false;
       }
 
-      res.setHeader("Cache-Control", "public, max-age=60");
+      res.setHeader("Cache-Control", "private, no-store");
       sendJSON(res, latestDebugSnapshot, 200);
     } catch (e) {
       sendJSON(res, { ok: false, error: e.message || String(e) }, 500);
@@ -3149,18 +3218,38 @@ async function load() {
 
   // 2. 限额配置更新：直写 Komari 核心数据库
   server.route("POST", "/api/plugin/net-forecast/update-quota", async (req, res) => {
+    // 安全：修改核心节点限额必须是已登录的 Komari 管理员，且仅接受 JSON（防 CSRF）
+    if (!adminUser(req)) {
+      sendJSON(res, { ok: false, error: "需要 Komari 管理员登录" }, 403);
+      return;
+    }
+    if (!isJsonRequest(req)) {
+      sendJSON(res, { ok: false, error: "请求必须使用 JSON" }, 415);
+      return;
+    }
     try {
       const data = parseBody(req.body);
       const uuid = data.uuid || data.node_id;
-      if (!uuid) {
+      if (typeof uuid !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(uuid)) {
         sendJSON(res, { ok: false, error: "Missing uuid" }, 400);
+        return;
+      }
+      const limit = Math.round(Number(data.traffic_limit));
+      const type = String(data.traffic_limit_type || "sum").toLowerCase();
+      if (!Number.isSafeInteger(limit) || limit < 0 || ["sum", "max", "min", "up", "down", "upload", "download"].indexOf(type) === -1) {
+        sendJSON(res, { ok: false, error: "限额参数无效" }, 400);
+        return;
+      }
+      const known = await fetchCoreClients();
+      if (!Array.isArray(known) || !known.some(c => c.uuid === uuid)) {
+        sendJSON(res, { ok: false, error: "找不到该节点" }, 404);
         return;
       }
 
       const payload = {
         uuid: uuid,
-        traffic_limit: Number(data.traffic_limit) >= 0 ? Number(data.traffic_limit) : 0,
-        traffic_limit_type: data.traffic_limit_type || "sum",
+        traffic_limit: limit,
+        traffic_limit_type: type,
       };
 
       let rpcSuccess = false;

@@ -1006,7 +1006,7 @@
     <!-- 底部调试与数据导出栏 -->
     <footer class="debug-footer-bar">
       <div class="footer-meta">
-        <span>NetForecast v26.1130.1</span>
+        <span>NetForecast v26.1130.2</span>
         <span class="dot">•</span>
         <span id="footerNodeCount">0 个节点已加载</span>
         <span class="dot">•</span>
@@ -1163,6 +1163,11 @@
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#039;");
+    }
+
+    // 内联 onclick 中的节点 ID 仅允许安全字符，杜绝引号逃逸
+    function safeId(id) {
+      return String(id == null ? "" : id).replace(/[^A-Za-z0-9_.-]/g, "");
     }
 
     const state = {
@@ -1891,7 +1896,7 @@
                   </div>
                 </div>
               </div>
-              <button class="btn-retry-node" id="btn-retry-${node.node_id}" onclick="retrySingleNode('${node.node_id}')">
+              <button class="btn-retry-node" id="btn-retry-${escapeHtml(node.node_id)}" onclick="retrySingleNode('${safeId(node.node_id)}')">
                 <span class="btn-icon">🔄</span> 重试此节点
               </button>
             </div>
@@ -1905,7 +1910,7 @@
           alertBannerHtml = `
             <div class="node-alert-banner critical">
               <span style="font-size:18px;">🚨</span>
-              <div>${node.warning_message}</div>
+              <div>${escapeHtml(node.warning_message)}</div>
             </div>
           `;
         } else if (node.status === "WARNING") {
@@ -1913,7 +1918,7 @@
           alertBannerHtml = `
             <div class="node-alert-banner warning">
               <span style="font-size:18px;">⚡</span>
-              <div>${node.warning_message}</div>
+              <div>${escapeHtml(node.warning_message)}</div>
             </div>
           `;
         } else {
@@ -1936,7 +1941,7 @@
         card.innerHTML = `
           <div class="node-header">
             <div class="node-title-wrap">
-              <span class="node-name">${node.node_name || node.node_id}</span>
+              <span class="node-name">${escapeHtml(node.node_name || node.node_id)}</span>
               <span class="mode-pill" title="${modeDef.desc}">⚖️ 计费: ${modeDef.badge}</span>
               <span class="node-quota-meta">
                 <span>📦 限额: <strong>${node.traffic_limit_formatted}</strong></span>
@@ -1947,7 +1952,7 @@
             <div style="display:flex; align-items:center; gap:10px;">
               ${fetchFailedBadge}
               ${badgeHtml}
-              <button class="node-edit-btn" onclick="openNodeModal('${node.node_id}')">⚙️ 设置限额</button>
+              <button class="node-edit-btn" onclick="openNodeModal('${safeId(node.node_id)}')">⚙️ 设置限额</button>
             </div>
           </div>
 
@@ -2018,9 +2023,9 @@
               </div>
             </div>
 
-            <div class="canvas-wrapper" id="wrap-${node.node_id}">
-              <canvas id="chart-${node.node_id}"></canvas>
-              <div class="tooltip" id="tip-${node.node_id}"></div>
+            <div class="canvas-wrapper" id="wrap-${escapeHtml(node.node_id)}">
+              <canvas id="chart-${escapeHtml(node.node_id)}"></canvas>
+              <div class="tooltip" id="tip-${escapeHtml(node.node_id)}"></div>
             </div>
           </div>
         `;

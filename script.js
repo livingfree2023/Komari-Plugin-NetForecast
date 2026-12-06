@@ -1460,6 +1460,16 @@ const WIDGET_HEAD_HTML = `<style id="netforecast-widget-style">
 
 const WIDGET_BODY_HTML = `<script>
 (function() {
+  // 输出转义：节点名等字段来自服务端数据，任何情况下都不能作为 HTML 直接拼接。
+  function esc(v) {
+    return String(v == null ? "" : v).replace(/[&<>"']/g, function (ch) {
+      if (ch === "&") return "&amp;";
+      if (ch === "<") return "&lt;";
+      if (ch === ">") return "&gt;";
+      if (ch === '"') return "&quot;";
+      return "&#39;";
+    });
+  }
   // Sample host surfaces only. Discovery is bounded and cached; widget writes never resample.
   var nfThemeRoot = document.getElementById("nf-floating-widget");
   var nfThemePage = null, nfThemeCard = null, nfThemeAccent = null;
@@ -2551,12 +2561,12 @@ const WIDGET_BODY_HTML = `<script>
 
       var pctText = (hasQuota && quotaBytes > 0) ? (Math.round((n.usage_ratio || 0) * 100) + "%") : (isEn ? "Uncapped" : "免额");
 
-      html += '<div class="nf-node-card" data-node-id="' + (n.node_id || '') + '" title="' + (isEn ? "Click to view instance details" : "点击跳转至节点详情页") + '">' +
+      html += '<div class="nf-node-card" data-node-id="' + esc(n.node_id || '') + '" title="' + (isEn ? "Click to view instance details" : "点击跳转至节点详情页") + '">' +
         '<div class="nf-row-head">' +
           '<div class="nf-node-name-wrap">' +
-            '<span class="nf-node-name">' + (n.node_name || n.node_id) + '</span>' +
+            '<span class="nf-node-name">' + esc(n.node_name || n.node_id) + '</span>' +
             '<span class="nf-node-jump">↗</span>' +
-            '<span class="nf-mode-badge">' + mode + '</span>' +
+            '<span class="nf-mode-badge">' + esc(mode) + '</span>' +
           '</div>' +
           '<div class="nf-status-wrap">' +
             '<span class="nf-badge ' + badgeClass + '">' + badgeText + '</span>' +
@@ -2854,8 +2864,18 @@ async function load() {
       const tzOffset = config.timezone_offset !== undefined && !isNaN(config.timezone_offset) ? Number(config.timezone_offset) : 8;
       const body = req.body ? parseBody(req.body) : {};
 
+      // 安全边界：匿名请求体只用于本次响应计算，绝不写入本地采样、日结历史或全局快照；
+      // 只有已登录管理员提交的 clients / raw_records_map 才会被持久化与广播。
+      // 公开看板仍可携带 30 天历史做即时推算，但攻击者无法再污染其他访客看到的数据。
+      const editor = adminUser(req);
+      const suppliedClients = Array.isArray(body.clients) ? body.clients : undefined;
+      const untrustedBody = !editor && Boolean(suppliedClients && suppliedClients.length);
+      const rawByNode = body.raw_records_map && typeof body.raw_records_map === "object" ? body.raw_records_map : {};
+      const canPersist = !untrustedBody;
+      const canUpdateSnapshot = !untrustedBody;
+
       // 1. 若为只读 GET 请求（或未传 clients 的空请求），且当前内存中已存在完整的全局快照，直接复用秒级响应（数据 100% 对齐，0 次计算开销）
-      if ((!body.clients || body.clients.length === 0) && lastSnapshotUpdateTime > 0 && latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && latestDebugSnapshot.nodes && latestDebugSnapshot.nodes.length > 0) {
+      if ((!suppliedClients || suppliedClients.length === 0) && lastSnapshotUpdateTime > 0 && (Date.now() - lastSnapshotUpdateTime < SNAPSHOT_CACHE_TTL_MS) && latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && latestDebugSnapshot.nodes && latestDebugSnapshot.nodes.length > 0) {
         const crit = latestDebugSnapshot.nodes.filter((n) => n.status === "CRITICAL").length;
         const warn = latestDebugSnapshot.nodes.filter((n) => n.status === "WARNING").length;
         const safe = latestDebugSnapshot.nodes.filter((n) => n.status === "SAFE").length;
@@ -2875,15 +2895,13 @@ async function load() {
         return;
       }
 
-      let clients = await fetchCoreClients(body.clients);
+      let clients = await fetchCoreClients(suppliedClients);
 
       if (!clients) {
         clients = [];
       }
 
       const now = new Date();
-      const editor = adminUser(req);
-      const rawByNode = body.raw_records_map || {};
       if (editor) {
         const candidates = clients.filter(c => {
           const raw = rawByNode[c.uuid];
@@ -2895,15 +2913,16 @@ async function load() {
       }
       const list = clients.map((c) => {
         // 日记录已衔接实时增量，合并时覆盖相同日期的本地采样。
-        takeClientSample(c, now, tzOffset);
+        if (canPersist) takeClientSample(c, now, tzOffset);
         const raw = rawByNode[c.uuid];
         const supplied = Array.isArray(c.daily_history)
           ? c.daily_history.filter(row => row && typeof row.date === "string").map(row => ({ ...row, counter_breaks: undefined }))
           : [];
         const daily = raw && Array.isArray(raw.records)
           ? repairCounterHistory(supplied, raw.records, storage.getCounterBreaks(c.uuid), tzOffset) : supplied;
-        storage.setNodeDailyHistory(c.uuid, daily);
-        const history = storage.getNodeHistory(c.uuid);
+        if (canPersist) storage.setNodeDailyHistory(c.uuid, daily);
+        // 匿名请求用请求体中的历史即时计算（不落盘）；管理员与只读请求走本地持久化历史。
+        const history = canPersist ? storage.getNodeHistory(c.uuid) : daily;
         if (editor && raw && Array.isArray(raw.records) && raw.records.length > 0 && !c.fetch_failed
           && raw.has_live_sample !== false
           && (raw.live_sample_at == null || (Number.isFinite(raw.live_sample_at)
@@ -2923,10 +2942,12 @@ async function load() {
       const noQuotaCount = list.filter((n) => n.status === "NO_QUOTA").length;
 
       // 3. 仅当携带高精度完整打点历史 (daily_history / raw_records_map) 或全局快照尚未建立时，才更新全局快照
-      const hasFullHistory = (body.raw_records_map && Object.keys(body.raw_records_map).length > 0) ||
-                             (Array.isArray(body.clients) && body.clients.some((c) => Array.isArray(c.daily_history) && c.daily_history.length > 0));
+      const hasFullHistory = Object.keys(rawByNode).length > 0 ||
+                             (Array.isArray(suppliedClients) && suppliedClients.some((c) => Array.isArray(c.daily_history) && c.daily_history.length > 0));
 
-      if (latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && Array.isArray(latestDebugSnapshot.nodes)) {
+      if (!canUpdateSnapshot) {
+        // 匿名请求携带的请求体不参与快照更新，防止未授权内容被广播给所有访客。
+      } else if (latestDebugSnapshot && JSON.stringify(latestDebugSnapshot.server_debug.config) === JSON.stringify(config) && Array.isArray(latestDebugSnapshot.nodes)) {
         if (list.length === 1 && latestDebugSnapshot.nodes.length > 1) {
           // 单节点重试局部更新：外科手术式局部更新快照中的该节点，不冲刷其余节点！
           const updatedNode = list[0];
@@ -2947,7 +2968,7 @@ async function load() {
               node_count: list.length,
               cached_at: new Date().toISOString(),
               cache_ttl_seconds: 180,
-              source: body.raw_records_map ? "overview_full_sync" : "overview_sync"
+              source: Object.keys(rawByNode).length > 0 ? "overview_full_sync" : "overview_sync"
             },
             server_debug: {
               ok: true,
@@ -2959,7 +2980,7 @@ async function load() {
               clients: clients
             },
             nodes: list,
-            raw_records_map: Object.assign({}, latestDebugSnapshot.raw_records_map || {}, body.raw_records_map || {})
+            raw_records_map: Object.assign({}, latestDebugSnapshot.raw_records_map || {}, rawByNode)
           };
           lastSnapshotUpdateTime = Date.now();
         }
@@ -2972,7 +2993,7 @@ async function load() {
             node_count: list.length,
             cached_at: new Date().toISOString(),
             cache_ttl_seconds: 180,
-            source: body.raw_records_map ? "overview_full_sync" : "overview_sync"
+            source: Object.keys(rawByNode).length > 0 ? "overview_full_sync" : "overview_sync"
           },
           server_debug: {
             ok: true,
@@ -2984,7 +3005,7 @@ async function load() {
             clients: clients
           },
           nodes: list,
-          raw_records_map: body.raw_records_map || {}
+          raw_records_map: rawByNode
         };
         lastSnapshotUpdateTime = Date.now();
       }
@@ -3006,27 +3027,46 @@ async function load() {
     }
   };
 
+  // 对外（未登录）只暴露图表所需字段，绝不返回节点 token、IP、备注等敏感数据。
+  function publicSnapshot(snapshot) {
+    const debug = (snapshot && snapshot.server_debug) || {};
+    return {
+      meta: (snapshot && snapshot.meta) || {},
+      nodes: (snapshot && snapshot.nodes) || [],
+      server_debug: {
+        ok: true,
+        server_time: debug.server_time || null,
+        config: debug.config || null,
+        clients_count: Array.isArray(debug.clients) ? debug.clients.length : 0
+      }
+    };
+  }
+
   // 诊断数据导出静态接口（直接响应纯文本 JSON，3分钟内存缓存，单次请求 <1ms，彻底免疫 DoS）
   const handleExportJson = async (req, res) => {
     try {
       const now = Date.now();
+      const editor = adminUser(req);
+      const respond = (payload) => {
+        // 敏感快照只允许管理员读取，且不进入共享缓存。
+        res.setHeader("Cache-Control", editor ? "private, max-age=60" : "no-store");
+        sendJSON(res, editor ? payload : publicSnapshot(payload), 200);
+      };
       // 1. 若内存快照有效（3 分钟内），直接从内存返回（耗时 < 1ms，0 次数据库查询，彻底免疫 DoS 攻击）
       if (latestDebugSnapshot && (now - lastSnapshotUpdateTime < SNAPSHOT_CACHE_TTL_MS)) {
-        res.setHeader("Cache-Control", "public, max-age=60");
         const ageSeconds = Math.round((now - lastSnapshotUpdateTime) / 1000);
         const copy = Object.assign({}, latestDebugSnapshot);
         copy.meta = Object.assign({}, copy.meta, {
           cache_hit: true,
           cache_age_seconds: ageSeconds
         });
-        sendJSON(res, copy, 200);
+        respond(copy);
         return;
       }
 
       // 2. 若快照正在刷新或已存在快照且仍处于 60 秒节流窗口内，直接返回既有快照防击穿
       if (isRefreshingSnapshot && latestDebugSnapshot) {
-        res.setHeader("Cache-Control", "public, max-age=60");
-        sendJSON(res, latestDebugSnapshot, 200);
+        respond(latestDebugSnapshot);
         return;
       }
 
@@ -3070,8 +3110,7 @@ async function load() {
         isRefreshingSnapshot = false;
       }
 
-      res.setHeader("Cache-Control", "public, max-age=60");
-      sendJSON(res, latestDebugSnapshot, 200);
+      respond(latestDebugSnapshot);
     } catch (e) {
       sendJSON(res, { ok: false, error: e.message || String(e) }, 500);
     }
@@ -3150,17 +3189,35 @@ async function load() {
   // 2. 限额配置更新：直写 Komari 核心数据库
   server.route("POST", "/api/plugin/net-forecast/update-quota", async (req, res) => {
     try {
+      // 只有管理员可以修改节点限额：该接口会以管理员身份调用核心 RPC。
+      const editor = adminUser(req);
+      if (!editor) {
+        sendJSON(res, { ok: false, error: "需要 Komari 管理员登录" }, 403);
+        return;
+      }
       const data = parseBody(req.body);
       const uuid = data.uuid || data.node_id;
-      if (!uuid) {
-        sendJSON(res, { ok: false, error: "Missing uuid" }, 400);
+      if (typeof uuid !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(uuid)) {
+        sendJSON(res, { ok: false, error: "Invalid uuid" }, 400);
+        return;
+      }
+
+      const limit = Number(data.traffic_limit);
+      if (!Number.isSafeInteger(limit) || limit < 0) {
+        sendJSON(res, { ok: false, error: "Invalid traffic_limit" }, 400);
+        return;
+      }
+      const allowedModes = ["sum", "max", "min", "up", "down", "upload", "download"];
+      const mode = String(data.traffic_limit_type || "sum").toLowerCase();
+      if (allowedModes.indexOf(mode) === -1) {
+        sendJSON(res, { ok: false, error: "Invalid traffic_limit_type" }, 400);
         return;
       }
 
       const payload = {
         uuid: uuid,
-        traffic_limit: Number(data.traffic_limit) >= 0 ? Number(data.traffic_limit) : 0,
-        traffic_limit_type: data.traffic_limit_type || "sum",
+        traffic_limit: limit,
+        traffic_limit_type: mode,
       };
 
       let rpcSuccess = false;

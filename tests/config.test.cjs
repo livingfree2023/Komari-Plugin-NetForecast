@@ -203,7 +203,9 @@ test('overview preserves synced usage without adding the same live increment twi
 
   async function sync(update) {
     let response;
-    await handler({ body: JSON.stringify({ clients: [{ ...client, ...update }] }) }, {
+    // 落盘采样只允许管理员会话触发；该用例模拟管理看板同步。
+    await handler({ context: admin, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ clients: [{ ...client, ...update }] }) }, {
       setHeader() {}, end: body => { response = JSON.parse(body); },
     });
     assert.equal(response.ok, true);

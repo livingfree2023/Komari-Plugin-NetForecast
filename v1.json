@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated_at": "2026-12-01T07:34:36.000Z",
+  "updated_at": "2026-12-06T12:56:20.000Z",
   "plugins": [
     {
       "name": {
@@ -12,12 +12,12 @@
         "zh_CN": "全节点账单周期进出站流量增量堆叠柱状图与计费规则自适应累计折线图，直连核心数据库，预测重置日流量并提供超限告警",
         "en": "All-nodes billing cycle stacked bar and billing-adaptive cumulative charts, directly synced with core database, forecasting reset day usage and exhaustion alerts"
       },
-      "version": "26.1130.1",
+      "version": "26.1206.1",
       "author": "livingfree2023",
       "komari": "",
       "url": "https://github.com/livingfree2023/Komari-Plugin-NetForecast",
-      "download": "https://github.com/livingfree2023/Komari-Plugin-NetForecast/releases/download/v26.1130.1/net-forecast.zip",
-      "sha256": "8a49b83efa0b697970624fd7d9919f374a389f69e3dbf93809eb7294a71b7a2e"
+      "download": "https://github.com/livingfree2023/Komari-Plugin-NetForecast/releases/download/v26.1206.1/net-forecast.zip",
+      "sha256": "d96cacdf15a34b94fb17458b2ca1c99cbebaf8f0d85d5afcb2692e0d3d485821"
     }
   ]
 }

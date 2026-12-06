@@ -1,6 +1,6 @@
 {
   "name": "komari-plugin-net-forecast",
-  "version": "26.1206.1",
+  "version": "26.1206.2",
   "description": "Network traffic forecasting and quota exhaustion alert plugin for Komari",
   "main": "script.js",
   "scripts": {
@@ -8,7 +8,7 @@
     "build": "tsc",
     "package": "zip -r net-forecast.zip komari-plugin.json script.js pages assets README.md LICENSE",
     "check": "node scripts/sync-version.cjs --check && tsc --noEmit",
-    "test": "node --test tests/widget.test.cjs tests/config.test.cjs tests/cycle-series.test.cjs",
+    "test": "node --test tests/widget.test.cjs tests/config.test.cjs tests/cycle-series.test.cjs tests/xss.test.cjs",
     "test:browser": "node --test tests/widget-theme.browser.cjs",
     "sync:version": "node scripts/sync-version.cjs",
     "prepackage": "npm run sync:version"

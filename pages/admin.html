@@ -1006,7 +1006,7 @@
     <!-- 底部调试与数据导出栏 -->
     <footer class="debug-footer-bar">
       <div class="footer-meta">
-        <span>NetForecast v26.1206.1</span>
+        <span>NetForecast v26.1206.2</span>
         <span class="dot">•</span>
         <span id="footerNodeCount">0 个节点已加载</span>
         <span class="dot">•</span>
@@ -1156,7 +1156,7 @@
     }
 
     function escapeHtml(str) {
-      if (!str) return "";
+      if (str === null || str === undefined) return "";
       return String(str)
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
@@ -1944,9 +1944,9 @@
               <span class="node-name">${escapeHtml(node.node_name || node.node_id)}</span>
               <span class="mode-pill" title="${modeDef.desc}">⚖️ 计费: ${modeDef.badge}</span>
               <span class="node-quota-meta">
-                <span>📦 限额: <strong>${node.traffic_limit_formatted}</strong></span>
+                <span>📦 限额: <strong>${escapeHtml(node.traffic_limit_formatted)}</strong></span>
                 <span>·</span>
-                <span>🗓️ ${node.has_expired_at ? `每月 <strong>${node.traffic_reset_day}</strong> 号重置` : `每月 <strong>${node.traffic_reset_day || 1}</strong> 号重置`}</span>
+                <span>🗓️ ${node.has_expired_at ? `每月 <strong>${escapeHtml(node.traffic_reset_day)}</strong> 号重置` : `每月 <strong>${escapeHtml(node.traffic_reset_day || 1)}</strong> 号重置`}</span>
               </span>
             </div>
             <div style="display:flex; align-items:center; gap:10px;">
@@ -1965,8 +1965,8 @@
                 <span>当月已用计费流量</span>
                 <span style="color:var(--cumulative);">● ${node.calibration ? "厂商校准" : "累计"}</span>
               </div>
-              <div class="kpi-number">${node.calibration ? formatBytes(node.cumulative.billable_bytes).replace(/([KMGTPE])B$/, "$1iB") : node.cumulative.billable_formatted}</div>
-              <div class="kpi-detail">物理入站: ${node.cumulative.in_formatted} | 物理出站: ${node.cumulative.out_formatted}</div>
+              <div class="kpi-number">${escapeHtml(node.calibration ? formatBytes(node.cumulative.billable_bytes).replace(/([KMGTPE])B$/, "$1iB") : node.cumulative.billable_formatted)}</div>
+              <div class="kpi-detail">物理入站: ${escapeHtml(node.cumulative.in_formatted)} | 物理出站: ${escapeHtml(node.cumulative.out_formatted)}</div>
             </div>
 
             <div class="node-kpi-item">
@@ -1974,25 +1974,25 @@
                 <span>7日均速消耗 (计费)</span>
                 <span>📈 均速</span>
               </div>
-              <div class="kpi-number">${node.daily_avg.billable_formatted} / 天</div>
+              <div class="kpi-number">${escapeHtml(node.daily_avg.billable_formatted)} / 天</div>
               <div class="kpi-detail">日入: ${formatBytes(node.daily_avg.in_bytes)}/天 | 日出: ${formatBytes(node.daily_avg.out_bytes)}/天</div>
             </div>
 
             <div class="node-kpi-item">
               <div class="kpi-title">
                 <span>计费周期倒计时</span>
-                <span>${node.cycle.cycleStart} ~ ${node.cycle.cycleEnd}</span>
+                <span>${escapeHtml(node.cycle.cycleStart)} ~ ${escapeHtml(node.cycle.cycleEnd)}</span>
               </div>
-              <div class="kpi-number">${node.cycle.daysRemaining} 天</div>
-              <div class="kpi-detail">本月已过 ${node.cycle.daysElapsed} 天 / 共计 ${node.cycle.daysTotal} 天</div>
+              <div class="kpi-number">${escapeHtml(node.cycle.daysRemaining)} 天</div>
+              <div class="kpi-detail">本月已过 ${escapeHtml(node.cycle.daysElapsed)} 天 / 共计 ${escapeHtml(node.cycle.daysTotal)} 天</div>
             </div>
 
             <div class="node-kpi-item">
               <div class="kpi-title">
                 <span>预测周期总计费消耗</span>
-                <span>${node.has_quota ? '配额: ' + node.traffic_limit_formatted : '未配额'}</span>
+                <span>${node.has_quota ? '配额: ' + escapeHtml(node.traffic_limit_formatted) : '未配额'}</span>
               </div>
-              <div class="kpi-number">${node.projected.billable_formatted}</div>
+              <div class="kpi-number">${escapeHtml(node.projected.billable_formatted)}</div>
               <div class="progress-bar-bg">
                 <div class="${progressClass}" style="width: ${progressWidth};"></div>
               </div>
@@ -2320,7 +2320,7 @@
           tooltip.style.left = Math.min(w - 210, Math.max(10, closest.x - 90)) + "px";
           tooltip.style.top = Math.max(8, pad.top + 8) + "px";
 
-          let dateTag = it.date;
+          let dateTag = escapeHtml(it.date);
           if (it.is_today) {
             dateTag += ' <span style="color:#38bdf8; font-weight:700; font-size:11px;">(今日截至当前)</span>';
           } else if (it.is_forecast) {

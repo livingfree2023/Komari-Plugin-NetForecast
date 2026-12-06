@@ -384,6 +384,74 @@ function createCalibrationMeter(calibration) {
   };
 }
 
+// 服务端输出校验（纵深防御）：数值字段强制为有限数字，日期与枚举字段白名单校验，
+// 文本字段移除控制字符与尖括号并限长。前端仍需对所有字段做 HTML 转义。
+const FORECAST_STATUSES = ["SAFE", "WARNING", "CRITICAL", "NO_QUOTA"];
+const FORECAST_LIMIT_TYPES = ["sum", "max", "min", "up", "down", "upload", "download"];
+function sanitizeForecastOutput(o) {
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const numOrNull = (v) => (v === null || v === undefined ? null : num(v));
+  const date = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : "");
+  const text = (v, max = 200) => (v === null || v === undefined ? v : String(v).replace(/[\u0000-\u001f\u007f<>]/g, "").slice(0, max));
+  const group = (g) => {
+    if (!g || typeof g !== "object") return g;
+    const out = {};
+    Object.keys(g).forEach((k) => { out[k] = k.endsWith("_formatted") ? text(g[k], 40) : num(g[k]); });
+    return out;
+  };
+  o.node_id = text(o.node_id, 128);
+  o.node_name = text(o.node_name);
+  o.tags = Array.isArray(o.tags) ? o.tags.map((t) => text(t)) : text(o.tags, 500);
+  o.group = text(o.group);
+  o.expired_at_raw = text(o.expired_at_raw, 64);
+  o.expired_at_str = text(o.expired_at_str, 64);
+  o.reset_day_desc = text(o.reset_day_desc);
+  o.warning_message = text(o.warning_message, 300);
+  o.fetch_error = text(o.fetch_error);
+  o.traffic_limit_formatted = text(o.traffic_limit_formatted, 40);
+  o.traffic_limit_bytes = num(o.traffic_limit_bytes);
+  o.traffic_reset_day = num(o.traffic_reset_day);
+  o.usage_ratio = num(o.usage_ratio);
+  o.days_until_exhaustion = numOrNull(o.days_until_exhaustion);
+  o.exhaustion_date = o.exhaustion_date === null || o.exhaustion_date === undefined ? o.exhaustion_date : date(o.exhaustion_date);
+  o.status = FORECAST_STATUSES.indexOf(o.status) !== -1 ? o.status : "NO_QUOTA";
+  o.traffic_limit_type = FORECAST_LIMIT_TYPES.indexOf(String(o.traffic_limit_type).toLowerCase()) !== -1 ? String(o.traffic_limit_type).toLowerCase() : "sum";
+  o.has_quota = Boolean(o.has_quota);
+  o.has_expired_at = Boolean(o.has_expired_at);
+  o.fetch_failed = Boolean(o.fetch_failed);
+  o.cumulative = group(o.cumulative);
+  o.daily_avg = group(o.daily_avg);
+  o.projected = group(o.projected);
+  if (o.calibration) {
+    o.calibration = {
+      used_bytes: num(o.calibration.used_bytes),
+      applied_at: num(o.calibration.applied_at),
+      cycle_start: date(o.calibration.cycle_start),
+      cycle_end: date(o.calibration.cycle_end),
+    };
+  }
+  if (o.cycle) {
+    o.cycle.cycleStart = date(o.cycle.cycleStart);
+    o.cycle.cycleEnd = date(o.cycle.cycleEnd);
+    o.cycle.daysTotal = num(o.cycle.daysTotal);
+    o.cycle.daysElapsed = num(o.cycle.daysElapsed);
+    o.cycle.daysRemaining = num(o.cycle.daysRemaining);
+  }
+  o.chart_series = (Array.isArray(o.chart_series) ? o.chart_series : []).map((p) => ({
+    date: date(p.date),
+    timestamp: num(p.timestamp),
+    has_data: Boolean(p.has_data),
+    in_bytes: num(p.in_bytes),
+    out_bytes: num(p.out_bytes),
+    total_bytes: num(p.total_bytes),
+    cumulative_bytes: num(p.cumulative_bytes),
+    cumulative_billable: numOrNull(p.cumulative_billable),
+    is_today: Boolean(p.is_today),
+    is_forecast: Boolean(p.is_forecast),
+  }));
+  return o;
+}
+
 /**
  * 核心预测与状态推算（严格使用真实数据，绝不构造假数据）
  */
@@ -495,7 +563,7 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
 
   const chartSeries = buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, cumulativeBillable, cumulativeIn, cumulativeOut, now, tzOffsetHours, activeCalibration);
 
-  return {
+  return sanitizeForecastOutput({
     node_id: node.uuid,
     node_name: node.name || node.uuid,
     tags: node.tags,
@@ -552,7 +620,7 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
     chart_series: chartSeries,
     fetch_failed: Boolean(node.fetch_failed),
     fetch_error: node.fetch_error || null,
-  };
+  });
 }
 
 // 纯时序流量存储（只存流量采样统计，无数据就返回空，绝不伪造种子数据）

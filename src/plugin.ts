@@ -13,7 +13,12 @@ type RawHistory = {
   live_sample_at?: number | string | null;
   has_live_sample?: boolean;
 };
-type CoreStatusByNode = Record<string, { network?: { totalUp?: number; totalDown?: number; total_up?: number; total_down?: number; up?: number; down?: number } }>;
+type CoreNodeStatus = {
+  net_total_up?: number; net_total_down?: number; net_in?: number; net_out?: number;
+  traffic_cycle_mode?: string;
+  network?: { totalUp?: number; totalDown?: number; total_up?: number; total_down?: number; up?: number; down?: number };
+};
+type CoreStatusByNode = Record<string, CoreNodeStatus>;
 
 const syncFreshnessMs = 5 * 60_000;
 
@@ -133,12 +138,19 @@ export default definePlugin({
           const response = await server.call<CoreStatusByNode | { data: CoreStatusByNode }>("common:getNodesLatestStatus").catch(() => null);
           const statuses = (response as { data?: CoreStatusByNode } | null)?.data || (response as CoreStatusByNode | null);
           for (const client of clients) {
-            const network = statuses?.[client.uuid]?.network;
-            if (!network) continue;
-            client.net_total_up ??= network.totalUp ?? network.total_up;
-            client.net_total_down ??= network.totalDown ?? network.total_down;
-            if (typeof network.up === "number") client.net_out = network.up;
-            if (typeof network.down === "number") client.net_in = network.down;
+            const status = statuses?.[client.uuid];
+            if (!status) continue;
+            const network = status.network || {};
+            const rateOut = status.net_out ?? network.up;
+            const rateIn = status.net_in ?? network.down;
+            if (typeof rateOut === "number") client.net_out = rateOut;
+            if (typeof rateIn === "number") client.net_in = rateIn;
+            // Komari's status API flattens counters to net_total_*. From the traffic-ledger
+            // release on, a node in a non-agent cycle mode reports cycle totals there, not
+            // raw NIC counters; mixing those with raw history would corrupt the deltas.
+            if (status.traffic_cycle_mode && status.traffic_cycle_mode !== "agent") continue;
+            client.net_total_up ??= status.net_total_up ?? network.totalUp ?? network.total_up;
+            client.net_total_down ??= status.net_total_down ?? network.totalDown ?? network.total_down;
           }
         } catch (e) {
           console.warn("[NetForecast] getNodesLatestStatus RPC notice:", e);

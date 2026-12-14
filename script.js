@@ -2847,13 +2847,21 @@ async function load() {
           clients.forEach((c) => {
             const uuid = c.uuid || c.id;
             const item = statusData[uuid] || (statusData.data && statusData.data[uuid]);
-            if (item && item.network) {
-              const up = item.network.totalUp != null ? item.network.totalUp : item.network.total_up;
-              const down = item.network.totalDown != null ? item.network.totalDown : item.network.total_down;
-              if (c.net_total_up == null && up != null) c.net_total_up = Number(up);
-              if (c.net_total_down == null && down != null) c.net_total_down = Number(down);
-              if (typeof item.network.up === "number") c.net_out = item.network.up;
-              if (typeof item.network.down === "number") c.net_in = item.network.down;
+            if (item) {
+              const network = item.network || {};
+              const rateOut = item.net_out != null ? item.net_out : network.up;
+              const rateIn = item.net_in != null ? item.net_in : network.down;
+              if (typeof rateOut === "number") c.net_out = rateOut;
+              if (typeof rateIn === "number") c.net_in = rateIn;
+              // Komari's status API flattens counters to net_total_*. From the traffic-ledger
+              // release on, a node in a non-agent cycle mode reports cycle totals there, not
+              // raw NIC counters; mixing those with raw history would corrupt the deltas.
+              if (!item.traffic_cycle_mode || item.traffic_cycle_mode === "agent") {
+                const up = item.net_total_up != null ? item.net_total_up : (network.totalUp != null ? network.totalUp : network.total_up);
+                const down = item.net_total_down != null ? item.net_total_down : (network.totalDown != null ? network.totalDown : network.total_down);
+                if (c.net_total_up == null && up != null) c.net_total_up = Number(up);
+                if (c.net_total_down == null && down != null) c.net_total_down = Number(down);
+              }
             }
           });
         }

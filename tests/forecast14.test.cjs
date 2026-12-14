@@ -23,6 +23,7 @@ test('14-day average is a plain mean of the last 14 past days, ignoring the cycl
   assert.equal(r.daily_avg_14.in_bytes, expected);
   assert.equal(r.daily_avg_14.days, 14);
   assert.equal(r.daily_avg.days, 7);
+  assert.equal(r.daily_avg.in_bytes, 160); // 7-day is a plain mean too: days 13..19 → 10*d
 });
 
 test('short history uses the available days and reports how many', () => {

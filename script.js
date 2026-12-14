@@ -459,25 +459,22 @@ function sanitizeForecastOutput(o) {
 
 /**
  * 过去完整天（不含今日、跳过无流量的缺失日）的日均入/出站量。
- * weighted=true 时越近的日子权重越高（7 日均速沿用的算法）；false 为普通算术平均。
+ * 7 日与 14 日均速均为普通算术平均（不按日期加权）。
  * 历史不足 windowDays 时只用已有天数，并通过 days 告知实际样本数，绝不按 windowDays 硬除。
  */
-function averageDailyUsage(records, today, windowDays, weighted) {
+function averageDailyUsage(records, today, windowDays) {
   const days = records
     .filter(r => r.date < today && (r.in_bytes || 0) + (r.out_bytes || 0) > 0)
     .sort((a, b) => a.date.localeCompare(b.date))
     .slice(-windowDays);
   if (days.length === 0) return { in: 0, out: 0, days: 0 };
-  let weightSum = 0;
   let inSum = 0;
   let outSum = 0;
-  days.forEach((record, index) => {
-    const weight = weighted ? 1 + (index / days.length) * 1.2 : 1;
-    inSum += (record.in_bytes || 0) * weight;
-    outSum += (record.out_bytes || 0) * weight;
-    weightSum += weight;
-  });
-  return { in: Math.round(inSum / weightSum), out: Math.round(outSum / weightSum), days: days.length };
+  for (const record of days) {
+    inSum += record.in_bytes || 0;
+    outSum += record.out_bytes || 0;
+  }
+  return { in: Math.round(inSum / days.length), out: Math.round(outSum / days.length), days: days.length };
 }
 
 /**
@@ -513,8 +510,8 @@ function calculateNodeForecast(history, node, warningThresholdPercent = 90, now 
   // 2. 日均增量：只使用今日之前、有真实流量的完整天（不受账期重置影响，取的是速率）。
   // 若无过去历史打点（如插件安装首日），按本周期真实已用流量和已过天数推算均速。
   const pastDays = Object.values(dailyHistory);
-  const avg7 = averageDailyUsage(pastDays, today, 7, true);
-  const avg14 = averageDailyUsage(pastDays, today, 14, false);
+  const avg7 = averageDailyUsage(pastDays, today, 7);
+  const avg14 = averageDailyUsage(pastDays, today, 14);
   const cycleFallback = (avg) => (avg.days === 0 && cycle.daysElapsed > 0 && cumulativePhysicalTotal > 0
     ? { in: Math.round(cumulativeIn / cycle.daysElapsed), out: Math.round(cumulativeOut / cycle.daysElapsed), days: 0 }
     : avg);

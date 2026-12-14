@@ -320,6 +320,8 @@ export function sanitizeForecastOutput<T>(input: T): T {
   o.cumulative = group(o.cumulative);
   o.daily_avg = group(o.daily_avg);
   o.projected = group(o.projected);
+  if (o.daily_avg_14) o.daily_avg_14 = group(o.daily_avg_14);
+  if (o.projected_14) o.projected_14 = group(o.projected_14);
   if (o.calibration) {
     o.calibration = {
       used_bytes: num(o.calibration.used_bytes),
@@ -344,10 +346,34 @@ export function sanitizeForecastOutput<T>(input: T): T {
     total_bytes: num(p.total_bytes),
     cumulative_bytes: num(p.cumulative_bytes),
     cumulative_billable: numOrNull(p.cumulative_billable),
+    cumulative_billable_14: numOrNull(p.cumulative_billable_14),
     is_today: Boolean(p.is_today),
     is_forecast: Boolean(p.is_forecast),
   }));
   return o;
+}
+
+/**
+ * 过去完整天（不含今日、跳过无流量的缺失日）的日均入/出站量。
+ * weighted=true 时越近的日子权重越高（7 日均速沿用的算法）；false 为普通算术平均。
+ * 历史不足 windowDays 时只用已有天数，并通过 days 告知实际样本数，绝不按 windowDays 硬除。
+ */
+export function averageDailyUsage(records: TrafficRecord[], today: string, windowDays: number, weighted: boolean): { in: number; out: number; days: number } {
+  const days = records
+    .filter(r => r.date < today && (r.in_bytes || 0) + (r.out_bytes || 0) > 0)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(-windowDays);
+  if (days.length === 0) return { in: 0, out: 0, days: 0 };
+  let weightSum = 0;
+  let inSum = 0;
+  let outSum = 0;
+  days.forEach((record, index) => {
+    const weight = weighted ? 1 + (index / days.length) * 1.2 : 1;
+    inSum += (record.in_bytes || 0) * weight;
+    outSum += (record.out_bytes || 0) * weight;
+    weightSum += weight;
+  });
+  return { in: Math.round(inSum / weightSum), out: Math.round(outSum / weightSum), days: days.length };
 }
 
 /**
@@ -389,35 +415,20 @@ export function calculateNodeForecast(
   const cumulativePhysicalTotal = cumulativeIn + cumulativeOut;
   const cumulativeBillable = meter ? meter.billable() : computeBillableAmount(cumulativeIn, cumulativeOut, mode);
 
-  let dailyAvgIn = 0;
-  let dailyAvgOut = 0;
-
-  // 2. 计算日均增量：优先参考过去（不包含尚未完整的今日）真实打点增量；
-  // 若无过去历史打点记录（如插件安装首日），严格根据本周期真实已用流量和已过天数推算均速
-  const validPastDays = Array.from(dailyHistory.values())
-    .filter(r => r.date < today && (r.in_bytes || 0) + (r.out_bytes || 0) > 0)
-    .sort((a, b) => a.date.localeCompare(b.date))
-    .slice(-7);
-
-  if (validPastDays.length > 0) {
-    let weightSum = 0;
-    let weightedInSum = 0;
-    let weightedOutSum = 0;
-
-    validPastDays.forEach((record, index) => {
-      const weight = 1 + (index / validPastDays.length) * 1.2;
-      weightedInSum += (record.in_bytes || 0) * weight;
-      weightedOutSum += (record.out_bytes || 0) * weight;
-      weightSum += weight;
-    });
-
-    dailyAvgIn = Math.round(weightedInSum / weightSum);
-    dailyAvgOut = Math.round(weightedOutSum / weightSum);
-  } else if (cycle.daysElapsed > 0 && cumulativePhysicalTotal > 0) {
-    // 严格按真实累计值与已过天数求均速，绝无随机数
-    dailyAvgIn = Math.round(cumulativeIn / cycle.daysElapsed);
-    dailyAvgOut = Math.round(cumulativeOut / cycle.daysElapsed);
-  }
+  // 2. 日均增量：只使用今日之前、有真实流量的完整天（不受账期重置影响，取的是速率）。
+  // 若无过去历史打点（如插件安装首日），按本周期真实已用流量和已过天数推算均速。
+  const pastDays = Array.from(dailyHistory.values());
+  const avg7 = averageDailyUsage(pastDays, today, 7, true);
+  const avg14 = averageDailyUsage(pastDays, today, 14, false);
+  const cycleFallback = (avg: { in: number; out: number; days: number }) => (avg.days === 0 && cycle.daysElapsed > 0 && cumulativePhysicalTotal > 0
+    ? { in: Math.round(cumulativeIn / cycle.daysElapsed), out: Math.round(cumulativeOut / cycle.daysElapsed), days: 0 }
+    : avg);
+  const daily7 = cycleFallback(avg7);
+  const daily14 = cycleFallback(avg14);
+  const dailyAvgIn = daily7.in;
+  const dailyAvgOut = daily7.out;
+  const dailyAvg14In = daily14.in;
+  const dailyAvg14Out = daily14.out;
 
   const dailyAvgTotal = dailyAvgIn + dailyAvgOut;
   const dailyAvgBillable = meter ? meter.billable(dailyAvgIn, dailyAvgOut) - cumulativeBillable : computeBillableAmount(dailyAvgIn, dailyAvgOut, mode);
@@ -427,6 +438,14 @@ export function calculateNodeForecast(
   const projectedOut = cumulativeOut + dailyAvgOut * cycle.daysRemaining;
   const projectedPhysicalTotal = cumulativePhysicalTotal + dailyAvgTotal * cycle.daysRemaining;
   const projectedBillable = meter ? meter.billable(dailyAvgIn * cycle.daysRemaining, dailyAvgOut * cycle.daysRemaining) : computeBillableAmount(projectedIn, projectedOut, mode);
+
+  // 14 日均速预测：仅用于展示对比，状态与告警仍以 7 日均速为准。
+  const dailyAvg14Total = dailyAvg14In + dailyAvg14Out;
+  const dailyAvg14Billable = meter ? meter.billable(dailyAvg14In, dailyAvg14Out) - cumulativeBillable : computeBillableAmount(dailyAvg14In, dailyAvg14Out, mode);
+  const projected14In = cumulativeIn + dailyAvg14In * cycle.daysRemaining;
+  const projected14Out = cumulativeOut + dailyAvg14Out * cycle.daysRemaining;
+  const projected14PhysicalTotal = cumulativePhysicalTotal + dailyAvg14Total * cycle.daysRemaining;
+  const projected14Billable = meter ? meter.billable(dailyAvg14In * cycle.daysRemaining, dailyAvg14Out * cycle.daysRemaining) : computeBillableAmount(projected14In, projected14Out, mode);
 
   // 4. 配额与状态评估
   const rawQuota = Number(node.traffic_limit) || 0;
@@ -474,7 +493,7 @@ export function calculateNodeForecast(
   }
 
   // 5. 构建账单周期时间序列与预测序列 (以 [cycleStart, cycleEnd] 为严格左右边界)
-  const chartSeries = buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, cumulativeBillable, cumulativeIn, cumulativeOut, now, tzOffsetHours, activeCalibration);
+  const chartSeries = buildCycleSeries(history, mode, cycle, dailyAvgIn, dailyAvgOut, cumulativeBillable, cumulativeIn, cumulativeOut, now, tzOffsetHours, activeCalibration, dailyAvg14In, dailyAvg14Out);
 
   return sanitizeForecastOutput({
     node_id: node.uuid,
@@ -514,8 +533,18 @@ export function calculateNodeForecast(
       out_bytes: dailyAvgOut,
       total_bytes: dailyAvgTotal,
       billable_bytes: dailyAvgBillable,
+      days: daily7.days,
       total_formatted: formatBytes(dailyAvgTotal),
       billable_formatted: formatBytes(dailyAvgBillable),
+    },
+    daily_avg_14: {
+      in_bytes: dailyAvg14In,
+      out_bytes: dailyAvg14Out,
+      total_bytes: dailyAvg14Total,
+      billable_bytes: dailyAvg14Billable,
+      days: daily14.days,
+      total_formatted: formatBytes(dailyAvg14Total),
+      billable_formatted: formatBytes(dailyAvg14Billable),
     },
     projected: {
       in_bytes: projectedIn,
@@ -524,6 +553,14 @@ export function calculateNodeForecast(
       billable_bytes: projectedBillable,
       physical_formatted: formatBytes(projectedPhysicalTotal),
       billable_formatted: formatBytes(projectedBillable),
+    },
+    projected_14: {
+      in_bytes: projected14In,
+      out_bytes: projected14Out,
+      physical_total: projected14PhysicalTotal,
+      billable_bytes: projected14Billable,
+      physical_formatted: formatBytes(projected14PhysicalTotal),
+      billable_formatted: formatBytes(projected14Billable),
     },
     usage_ratio: usageRatio,
     status,
@@ -554,7 +591,9 @@ export function buildCycleSeries(
   cumulativeOut: number = 0,
   now: Date = new Date(),
   tzOffsetHours: number = 8,
-  calibration?: UsageCalibration
+  calibration?: UsageCalibration,
+  dailyAvg14In?: number,
+  dailyAvg14Out?: number
 ): TrafficRecord[] {
   const todayStr = getTzDateParts(now, tzOffsetHours).dateStr;
   const cycleStartStr = getTzDateParts(cycle.cycleStartDate, tzOffsetHours).dateStr;
@@ -574,6 +613,7 @@ export function buildCycleSeries(
   const startOffset = !meter && currentCycleBillable > totalHistBillable ? currentCycleBillable - totalHistBillable : 0;
 
   const points: TrafficRecord[] = [];
+  const has14 = Number.isFinite(dailyAvg14In) && Number.isFinite(dailyAvg14Out);
   const cycleStartMs = cycle.cycleStartDate.getTime();
   const daysTotal = cycle.daysTotal;
   const nowMs = now.getTime();
@@ -645,6 +685,7 @@ export function buildCycleSeries(
         total_bytes: 0,
         cumulative_bytes: fCumBillable,
         cumulative_billable: fCumBillable,
+        ...(has14 && { cumulative_billable_14: meter ? meter.billable(dailyAvg14In! * futureStep, dailyAvg14Out! * futureStep) : lastValidCumBillable + computeBillableAmount(dailyAvg14In!, dailyAvg14Out!, mode) * futureStep }),
         is_today: false,
         is_forecast: true,
       });

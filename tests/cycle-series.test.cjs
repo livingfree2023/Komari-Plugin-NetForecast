@@ -161,7 +161,7 @@ test('TypeScript source and deployed script produce identical cycle series', () 
     const forecastArgs = [forecastHistory, forecastNode, 90, now, 8, 1, entry];
     const deployed = context.calculateNodeForecast(...forecastArgs);
     const reference = typed.exports.calculateNodeForecast(...forecastArgs);
-    for (const field of ['cumulative', 'daily_avg', 'projected', 'status', 'calibration', 'chart_series']) {
+    for (const field of ['cumulative', 'daily_avg', 'daily_avg_14', 'projected', 'projected_14', 'status', 'calibration', 'chart_series']) {
       assert.equal(JSON.stringify(reference[field]), JSON.stringify(deployed[field]), field);
     }
   }

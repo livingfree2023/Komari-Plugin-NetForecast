@@ -632,6 +632,10 @@ function readCounterPoints(records) {
     for (const row of records) {
         if (!row || !isCounter(row.net_total_down) || !isCounter(row.net_total_up))
             continue;
+        // Komari 1.6.2 reports today's unfinished bucket with both totals at 0. That is
+        // missing data, not a reset: using it would count the whole lifetime counter again.
+        if (row.net_total_down === 0 && row.net_total_up === 0)
+            continue;
         const at = typeof row.time === "string"
             ? Date.parse(row.time)
             : typeof row.time === "number" ? (row.time < 1e11 ? row.time * 1000 : row.time) : NaN;
@@ -884,6 +888,8 @@ class TrafficStorage {
 
   recordSample(nodeId, currentIn, currentOut, now = new Date(), tzOffsetHours = 8, inRate, outRate) {
     if (!nodeId || !Number.isFinite(currentIn) || !Number.isFinite(currentOut) || currentIn < 0 || currentOut < 0) return;
+    // Both totals at 0 means the node has no counter yet, not that it reset.
+    if (currentIn === 0 && currentOut === 0) return;
     const last = this.getLastSample(nodeId);
     this.lastCounters[nodeId] = {
       in: currentIn,

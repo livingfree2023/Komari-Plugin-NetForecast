@@ -1086,6 +1086,12 @@
       return curr >= prev ? curr - prev : curr;
     }
 
+    // Komari 1.6.2 返回的今日未完成桶两个累计计数器均为 0：这是缺失数据而非重置，
+    // 若当作重置会把整段网卡累计值再算一遍。
+    function hasCounterTotals(rec) {
+      return !(rec.net_total_up === 0 && rec.net_total_down === 0);
+    }
+
     /**
      * 将从 Komari 核心接口 /api/records/load 返回的真实网络打点记录按日汇总为进出站流量增量
      * 结合实时计数器（liveTotalUp/liveTotalDown）计算今日增量，全面支持 VPS 重启自适应（方案 1：时序差值积分 + 重置检测）
@@ -1139,6 +1145,7 @@
         let dayOut = 0;
 
         for (const rec of list) {
+          if (!hasCounterTotals(rec)) continue;
           if (typeof rec.net_total_up === "number") {
             if (lastKnownUp !== null) dayOut += calcCounterDelta(lastKnownUp, rec.net_total_up);
             lastKnownUp = rec.net_total_up;
@@ -1186,6 +1193,7 @@
 
       // 遍历今日库中已有的所有快照打点
       for (const rec of todayList) {
+        if (!hasCounterTotals(rec)) continue;
         if (typeof rec.net_total_up === "number") {
           if (lastKnownUp !== null) todayOut += calcCounterDelta(lastKnownUp, rec.net_total_up);
           lastKnownUp = rec.net_total_up;

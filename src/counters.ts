@@ -29,6 +29,9 @@ export function readCounterPoints(records: NetworkRecord[]): CounterPoint[] {
   const points = new Map<number, CounterPoint>();
   for (const row of records) {
     if (!row || !isCounter(row.net_total_down) || !isCounter(row.net_total_up)) continue;
+    // Komari 1.6.2 reports today's unfinished bucket with both totals at 0. That is
+    // missing data, not a reset: using it would count the whole lifetime counter again.
+    if (row.net_total_down === 0 && row.net_total_up === 0) continue;
     const at = typeof row.time === "string"
       ? Date.parse(row.time)
       : typeof row.time === "number" ? (row.time < 1e11 ? row.time * 1000 : row.time) : NaN;

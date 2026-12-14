@@ -54,6 +54,14 @@ for (const page of ['public.html', 'admin.html']) {
     near(today.out_bytes, 0.49, 'today out');
   });
 
+  test(`${page}: next Komari release fills today's bucket with the latest counter`, () => {
+    // Komari snapshot 2612140838: the newest daily bucket carries the last counter so far.
+    const days = byDate(aggregate([day('2026-12-12', 886.57, 866.38), day('2026-12-13', 952.5, 929.96), day('2026-12-14', 952.8, 930.2)], 952.99, 930.45));
+    near(days['2026-12-13'].in_bytes, 65.93, 'yesterday in');
+    near(days['2026-12-14'].in_bytes, 0.49, 'today in');
+    near(days['2026-12-14'].out_bytes, 0.49, 'today out');
+  });
+
   test(`${page}: reinstall whose first record is a real 0/0 counts from 0`, () => {
     // Old counter was small, so the new counter passes it: only a reset keeps the 3 GB.
     const days = byDate(aggregate([

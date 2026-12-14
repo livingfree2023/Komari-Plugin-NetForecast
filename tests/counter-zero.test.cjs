@@ -1,5 +1,6 @@
 // Komari 1.6.2 returns today's unfinished daily bucket with both totals at 0.
-// That row must be treated as missing data, never as a counter reset.
+// That trailing row is missing data, never a counter reset. A reinstalled agent
+// (counters restart, possibly with a real 0/0 record) must still count from 0.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
@@ -28,30 +29,64 @@ const records = [
 ];
 const now = new Date('2026-12-14T01:09:21Z');
 
+const day = (date, down, up, rates = 1000) =>
+  ({ time: `${date}T00:00:00Z`, net_in: rates, net_out: rates, net_total_down: down * GB, net_total_up: up * GB });
+const near = (actual, expected, label) =>
+  assert.ok(Math.abs(actual - expected * GB) < 1e6, `${label} = ${actual / GB} GB, expected ${expected} GB`);
+
 for (const page of ['public.html', 'admin.html']) {
-  test(`${page}: a 0/0 bucket does not count the lifetime counter as today's traffic`, () => {
-    const source = fs.readFileSync(path.join(root, 'pages', page), 'utf8');
-    const context = {};
-    vm.runInNewContext([
-      extract(source, 'function calcCounterDelta('),
-      extract(source, 'function hasCounterTotals('),
-      extract(source, 'function aggregateDailyFromRecords('),
-      'this.aggregate = aggregateDailyFromRecords;',
-    ].join('\n'), context);
-    // UTC+0 keeps every bucket on its own date, matching the export.
-    const days = context.aggregate(records, 930.45 * GB, 952.99 * GB, now, 0);
-    const today = days.find(row => row.is_today);
+  const source = fs.readFileSync(path.join(root, 'pages', page), 'utf8');
+  const context = {};
+  vm.runInNewContext([
+    extract(source, 'function calcCounterDelta('),
+    extract(source, 'function trailingEmptyCounterRecords('),
+    extract(source, 'function aggregateDailyFromRecords('),
+    'this.aggregate = aggregateDailyFromRecords;',
+  ].join('\n'), context);
+  // UTC+0 keeps every bucket on its own date.
+  const aggregate = (rows, liveDown, liveUp) => context.aggregate(rows, liveUp * GB, liveDown * GB, now, 0);
+  const byDate = rows => Object.fromEntries(rows.map(row => [row.date, row]));
+
+  test(`${page}: today's 0/0 bucket does not count the lifetime counter`, () => {
+    const today = aggregate(records, 952.99, 930.45).find(row => row.is_today);
     assert.equal(today.date, '2026-12-14');
-    assert.ok(Math.abs(today.in_bytes - 0.49 * GB) < 1e6, `today in = ${today.in_bytes / GB} GB`);
-    assert.ok(Math.abs(today.out_bytes - 0.49 * GB) < 1e6, `today out = ${today.out_bytes / GB} GB`);
+    near(today.in_bytes, 0.49, 'today in');
+    near(today.out_bytes, 0.49, 'today out');
+  });
+
+  test(`${page}: reinstall whose first record is a real 0/0 counts from 0`, () => {
+    // Old counter was small, so the new counter passes it: only a reset keeps the 3 GB.
+    const days = byDate(aggregate([
+      day('2026-12-11', 1, 1), day('2026-12-12', 0, 0), day('2026-12-13', 3, 3), day('2026-12-14', 0, 0),
+    ], 3.5, 3.5));
+    near(days['2026-12-13'].in_bytes, 3, 'day after reinstall in');
+    near(days['2026-12-13'].out_bytes, 3, 'day after reinstall out');
+    near(days['2026-12-14'].in_bytes, 0.5, 'today in');
+  });
+
+  test(`${page}: reinstall in the middle of today counts the new counter from 0`, () => {
+    // Today's bucket is Komari's 0/0; the live counter restarted at 2 GB.
+    const today = aggregate([day('2026-12-12', 886.57, 866.38), day('2026-12-13', 952.5, 929.96), day('2026-12-14', 0, 0)], 2, 2)
+      .find(row => row.is_today);
+    near(today.in_bytes, 2, 'today in');
+    near(today.out_bytes, 2, 'today out');
+  });
+
+  test(`${page}: reinstall between two past buckets counts from 0`, () => {
+    const days = byDate(aggregate([day('2026-12-12', 900, 900), day('2026-12-13', 4, 5), day('2026-12-14', 0, 0)], 4.5, 5.5));
+    near(days['2026-12-13'].in_bytes, 4, 'reinstall day in');
+    near(days['2026-12-13'].out_bytes, 5, 'reinstall day out');
   });
 }
 
-test('server counter points skip a 0/0 bucket', () => {
+test('server counter points drop only the trailing 0/0 bucket', () => {
   const context = { require: () => ({}), module: { exports: {} } };
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(root, 'script.js'), 'utf8'), context);
   const points = context.readCounterPoints(records);
   assert.equal(points.length, 3);
   assert.ok(points.every(point => point.down > 0 && point.up > 0));
+  // A 0/0 point followed by real counters is a reinstall and must stay.
+  const reinstall = context.readCounterPoints([day('2026-12-11', 1, 1), day('2026-12-12', 0, 0), day('2026-12-13', 3, 3)]);
+  assert.equal(JSON.stringify(reinstall.map(point => point.down / GB)), "[1,0,3]");
 });

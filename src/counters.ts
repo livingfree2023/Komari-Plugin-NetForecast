@@ -29,9 +29,6 @@ export function readCounterPoints(records: NetworkRecord[]): CounterPoint[] {
   const points = new Map<number, CounterPoint>();
   for (const row of records) {
     if (!row || !isCounter(row.net_total_down) || !isCounter(row.net_total_up)) continue;
-    // Komari 1.6.2 reports today's unfinished bucket with both totals at 0. That is
-    // missing data, not a reset: using it would count the whole lifetime counter again.
-    if (row.net_total_down === 0 && row.net_total_up === 0) continue;
     const at = typeof row.time === "string"
       ? Date.parse(row.time)
       : typeof row.time === "number" ? (row.time < 1e11 ? row.time * 1000 : row.time) : NaN;
@@ -44,7 +41,12 @@ export function readCounterPoints(records: NetworkRecord[]): CounterPoint[] {
       outRate: isCounter(row.net_out) ? row.net_out : -1,
     });
   }
-  return Array.from(points.values()).sort((a, b) => a.at - b.at);
+  const sorted = Array.from(points.values()).sort((a, b) => a.at - b.at);
+  // Komari 1.6.2 reports today's unfinished bucket (the newest) with both totals at 0.
+  // That is missing data, not a reset: using it would count the lifetime counter again.
+  // A 0/0 point followed by real counters is a reinstalled agent and stays.
+  while (sorted.length && sorted[sorted.length - 1].down === 0 && sorted[sorted.length - 1].up === 0) sorted.pop();
+  return sorted;
 }
 
 function counterIncrease(before: number, after: number): number {

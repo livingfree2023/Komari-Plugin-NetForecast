@@ -1086,10 +1086,17 @@
       return curr >= prev ? curr - prev : curr;
     }
 
-    // Komari 1.6.2 返回的今日未完成桶两个累计计数器均为 0：这是缺失数据而非重置，
-    // 若当作重置会把整段网卡累计值再算一遍。
-    function hasCounterTotals(rec) {
-      return !(rec.net_total_up === 0 && rec.net_total_down === 0);
+    // Komari 1.6.2 返回的今日未完成桶（序列末尾）两个累计计数器均为 0：这是缺失数据而非重置，
+    // 若当作重置会把整段网卡累计值再算一遍。只跳过末尾连续的 0/0 记录；
+    // 中间的 0/0 后面跟着真实计数，代表探针重装，仍按重置处理。
+    function trailingEmptyCounterRecords(sortedRecords) {
+      const empty = new Set();
+      for (let i = sortedRecords.length - 1; i >= 0; i--) {
+        const rec = sortedRecords[i];
+        if (rec.net_total_up !== 0 || rec.net_total_down !== 0) break;
+        empty.add(rec);
+      }
+      return empty;
     }
 
     /**
@@ -1107,6 +1114,7 @@
         const tb = new Date(b.time).getTime() || Number(b.time) || 0;
         return ta - tb;
       });
+      const pendingBuckets = trailingEmptyCounterRecords(sortedRecords);
 
       const dayGroups = {};
       sortedRecords.forEach((r) => {
@@ -1145,7 +1153,7 @@
         let dayOut = 0;
 
         for (const rec of list) {
-          if (!hasCounterTotals(rec)) continue;
+          if (pendingBuckets.has(rec)) continue;
           if (typeof rec.net_total_up === "number") {
             if (lastKnownUp !== null) dayOut += calcCounterDelta(lastKnownUp, rec.net_total_up);
             lastKnownUp = rec.net_total_up;
@@ -1193,7 +1201,7 @@
 
       // 遍历今日库中已有的所有快照打点
       for (const rec of todayList) {
-        if (!hasCounterTotals(rec)) continue;
+        if (pendingBuckets.has(rec)) continue;
         if (typeof rec.net_total_up === "number") {
           if (lastKnownUp !== null) todayOut += calcCounterDelta(lastKnownUp, rec.net_total_up);
           lastKnownUp = rec.net_total_up;

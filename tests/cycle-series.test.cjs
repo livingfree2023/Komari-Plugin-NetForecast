@@ -61,7 +61,7 @@ for (const [mode, expected] of Object.entries({ sum: 74, upload: 35, download: 3
     assert.equal(today.cumulative_billable, expected);
     assert.deepEqual([today.in_bytes, today.out_bytes], [4, 3]);
     assert.equal(result.chart_series.at(-1).cumulative_billable, result.projected.billable_bytes);
-    assert.deepEqual([result.daily_avg.in_bytes, result.daily_avg.out_bytes], [15, 14]);
+    assert.deepEqual([result.daily_avg.in_bytes, result.daily_avg.out_bytes], [16, 13]);
     assert.equal(result.status, 'SAFE');
     assert.equal(result.exhaustion_date, undefined);
   });
@@ -120,7 +120,7 @@ for (const [mode, expected, expectedDays] of [['max', 252, 5], ['min', 321, 3]])
     const result = context.calculateNodeForecast(history, node, 90, now, 8, 1, calibrated);
     const days = result.cycle.daysRemaining;
     const choose = mode === 'max' ? Math.max : Math.min;
-    const expectedProjection = 250 + choose(102 + 24 * days, 81 + 32 * days) - choose(100, 10);
+    const expectedProjection = 250 + choose(102 + 34 * days, 81 + 27 * days) - choose(100, 10);
     assert.equal(result.cumulative.billable_bytes, expected);
     assert.equal(result.status, 'CRITICAL');
     assert.equal(result.days_until_exhaustion, expectedDays);
@@ -161,7 +161,7 @@ test('TypeScript source and deployed script produce identical cycle series', () 
     const forecastArgs = [forecastHistory, forecastNode, 90, now, 8, 1, entry];
     const deployed = context.calculateNodeForecast(...forecastArgs);
     const reference = typed.exports.calculateNodeForecast(...forecastArgs);
-    for (const field of ['cumulative', 'daily_avg', 'projected', 'status', 'calibration', 'chart_series']) {
+    for (const field of ['cumulative', 'daily_avg', 'daily_avg_14', 'projected', 'projected_14', 'status', 'calibration', 'chart_series']) {
       assert.equal(JSON.stringify(reference[field]), JSON.stringify(deployed[field]), field);
     }
   }

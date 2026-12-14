@@ -16,6 +16,7 @@
       --outbound: #10b981;
       --cumulative: #f59e0b;
       --forecast-line: #fb923c;
+      --forecast14-line: #f472b6;
       --danger: #ef4444;
       --danger-bg: rgba(239, 68, 68, 0.16);
       --warning: #f59e0b;
@@ -462,6 +463,10 @@
     .legend-line.dashed {
       border-top: 2px dashed var(--forecast-line);
       height: 0;
+    }
+
+    .legend-line.dashed.f14 {
+      border-top-color: var(--forecast14-line);
     }
 
     .canvas-wrapper {
@@ -1932,6 +1937,18 @@
               <div class="kpi-detail">日入: ${formatBytes(node.daily_avg.in_bytes)}/天 | 日出: ${formatBytes(node.daily_avg.out_bytes)}/天</div>
             </div>
 
+            ${node.daily_avg_14 ? `
+            <div class="node-kpi-item">
+              <div class="kpi-title">
+                <span>14日均速消耗 (计费)</span>
+                <span style="color:var(--forecast14-line);">${node.daily_avg_14.days >= 14 ? "📊 均速" : node.daily_avg_14.days > 0 ? `仅 ${escapeHtml(node.daily_avg_14.days)} 天数据` : "按周期累计推算"}</span>
+              </div>
+              <div class="kpi-number">${escapeHtml(node.daily_avg_14.billable_formatted)} / 天</div>
+              <div class="kpi-detail">日入: ${formatBytes(node.daily_avg_14.in_bytes)}/天 | 日出: ${formatBytes(node.daily_avg_14.out_bytes)}/天</div>
+              ${node.projected_14 ? `<div class="kpi-detail">按此均速周期预测: <span style="color:var(--forecast14-line);">${escapeHtml(node.projected_14.billable_formatted)}</span></div>` : ""}
+            </div>
+            ` : ""}
+
             <div class="node-kpi-item">
               <div class="kpi-title">
                 <span>计费周期倒计时</span>
@@ -1972,8 +1989,14 @@
                 </div>
                 <div class="legend-item">
                   <div class="legend-line dashed"></div>
-                  <span>周期未来推算 (Forecast)</span>
+                  <span>7日均速推算 (Forecast)</span>
                 </div>
+                ${node.daily_avg_14 ? `
+                <div class="legend-item">
+                  <div class="legend-line dashed f14"></div>
+                  <span>14日均速推算</span>
+                </div>
+                ` : ""}
               </div>
             </div>
 
@@ -2040,6 +2063,9 @@
 
       if (node.projected && node.projected.billable_bytes > maxLine) {
         maxLine = node.projected.billable_bytes;
+      }
+      if (node.projected_14 && node.projected_14.billable_bytes > maxLine) {
+        maxLine = node.projected_14.billable_bytes;
       }
 
       maxBar = maxBar > 0 ? maxBar * 1.25 : 10 * GB;
@@ -2119,6 +2145,7 @@
       // 2. 绘制累计折线 (拒绝 0 贴地线，支持从第一个有效数据点起笔)
       const actualPts = [];
       const forecastPts = [];
+      const forecast14Pts = [];
       let todayPt = null;
 
       items.forEach((item, idx) => {
@@ -2131,8 +2158,12 @@
             todayPt = pt;
             actualPts.push(pt);
             forecastPts.push(pt); // 预测虚线从今日起点出发
+            forecast14Pts.push(pt);
           } else if (item.is_forecast) {
             forecastPts.push(pt);
+            if (typeof item.cumulative_billable_14 === "number") {
+              forecast14Pts.push({ x: cx, y: pad.top + chartH - (item.cumulative_billable_14 / maxLine) * chartH, item, index: idx });
+            }
           } else {
             actualPts.push(pt);
           }
@@ -2167,6 +2198,26 @@
         ctx.strokeStyle = "#ffffff";
         ctx.lineWidth = 1.6;
         ctx.stroke();
+      }
+
+      // 14 日均速预测虚线 (先画，使决定告警状态的 7 日线在上层)
+      if (forecast14Pts.length > 1) {
+        ctx.beginPath();
+        ctx.strokeStyle = "#f472b6";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([8, 4]);
+        forecast14Pts.forEach((pt, i) => {
+          if (i === 0) ctx.moveTo(pt.x, pt.y);
+          else ctx.lineTo(pt.x, pt.y);
+        });
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const last14 = forecast14Pts[forecast14Pts.length - 1];
+        ctx.beginPath();
+        ctx.arc(last14.x, last14.y, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#f472b6";
+        ctx.fill();
       }
 
       // 虚线预测部分 (平滑延伸至账单周期结束日)
@@ -2286,11 +2337,16 @@
           let contentHtml = "";
           if (it.is_forecast) {
             contentHtml = `
-              <div class="tooltip-row"><span style="color:var(--text-muted);">● 预计日均增速:</span> <span>${formatBytes(node.daily_avg.billable_bytes)}/天</span></div>
+              <div class="tooltip-row"><span style="color:var(--text-muted);">● 7日均速:</span> <span>${formatBytes(node.daily_avg.billable_bytes)}/天</span></div>
+              ${node.daily_avg_14 ? `<div class="tooltip-row"><span style="color:var(--text-muted);">● 14日均速:</span> <span>${formatBytes(node.daily_avg_14.billable_bytes)}/天</span></div>` : ""}
               <div class="tooltip-row" style="border-top:1px dashed rgba(255,255,255,0.15); padding-top:4px; margin-top:5px;">
-                <span style="color:var(--forecast-line);">● 预计周期累计:</span>
+                <span style="color:var(--forecast-line);">● 7日推算累计:</span>
                 <strong style="color:var(--forecast-line);">${formatBytes(it.cumulative_billable)}</strong>
               </div>
+              ${typeof it.cumulative_billable_14 === "number" ? `<div class="tooltip-row">
+                <span style="color:var(--forecast14-line);">● 14日推算累计:</span>
+                <strong style="color:var(--forecast14-line);">${formatBytes(it.cumulative_billable_14)}</strong>
+              </div>` : ""}
             `;
           } else if (!it.has_data && !it.is_today) {
             contentHtml = `

@@ -8,6 +8,7 @@ export interface TrafficRecord {
   total_bytes: number;
   cumulative_bytes?: number;
   cumulative_billable?: number | null;
+  cumulative_billable_14?: number | null; // 14 日均速预测线（仅未来点）
   has_data?: boolean;
   is_forecast?: boolean;
   is_today?: boolean;
@@ -101,10 +102,28 @@ export interface NodeForecastData {
     out_bytes: number;
     total_bytes: number;
     billable_bytes: number;
+    days: number; // 实际参与平均的天数（0 表示按本周期累计推算）
+    total_formatted: string;
+    billable_formatted: string;
+  };
+  daily_avg_14?: {
+    in_bytes: number;
+    out_bytes: number;
+    total_bytes: number;
+    billable_bytes: number;
+    days: number; // 不足 14 天时为实际天数
     total_formatted: string;
     billable_formatted: string;
   };
   projected: {
+    in_bytes: number;
+    out_bytes: number;
+    physical_total: number;
+    billable_bytes: number;
+    physical_formatted: string;
+    billable_formatted: string;
+  };
+  projected_14?: {
     in_bytes: number;
     out_bytes: number;
     physical_total: number;

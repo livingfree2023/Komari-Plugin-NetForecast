@@ -131,7 +131,7 @@ test('background sampling waits for fine evidence and skips an agent counter bre
   const call = async method => {
     if (method === 'admin:listClients') return [{ uuid }];
     if (method === 'common:getNodesLatestStatus') return {
-      [uuid]: { network: { totalDown: current[0], totalUp: current[1], down: 2, up: 2 } },
+      [uuid]: { client: uuid, net_total_down: current[0], net_total_up: current[1], net_in: 2, net_out: 2 },
     };
     if (method === 'public:getRecordsByUUID') return { records: complete ? fine : fine.slice(0, -1) };
     return {};
@@ -149,6 +149,28 @@ test('background sampling waits for fine evidence and skips an agent counter bre
   await runtime.crons[0].handler();
   const [, repaired] = await route(runtime, 'GET /api/plugin/net-forecast/export.json', undefined);
   assert.equal(repaired.nodes[0].cumulative.billable_bytes, 1200);
+});
+
+test('background sampling ignores ledger cycle totals from a non-agent Komari node', async () => {
+  // Next Komari release: the status API reports cycle totals for non-agent nodes, while
+  // the admin page syncs raw NIC counters. Mixing them would read as a counter reset.
+  const uuid = 'ledger-node';
+  const raw = 952e9;
+  let time = '2026-12-14T00:40:00Z';
+  const call = async method => {
+    if (method === 'admin:listClients') return [{ uuid }];
+    if (method === 'common:getNodesLatestStatus') return {
+      [uuid]: { client: uuid, net_total_down: 100e9, net_total_up: 100e9, net_in: 2, net_out: 2, traffic_cycle_mode: 'monthly' },
+    };
+    return {};
+  };
+  const runtime = await boot({ timezone_offset: 8 }, { disk: memoryDisk(), call, Date: fixedClock(() => time) });
+  const sync = { clients: [{ uuid, net_total_down: raw, net_total_up: raw, daily_history: [] }] };
+  await route(runtime, 'POST /api/plugin/net-forecast/overview', sync);
+  await runtime.crons[0].handler();
+  // A fresh admin sync recomputes from stored history instead of the cached snapshot.
+  const [, overview] = await route(runtime, 'POST /api/plugin/net-forecast/overview', sync);
+  assert.equal(overview.nodes[0].cumulative.physical_total, 0);
 });
 
 test('only admins can persist or revoke a calibration anchored to their fresh node sync', async () => {

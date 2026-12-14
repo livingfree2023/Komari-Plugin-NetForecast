@@ -41,7 +41,12 @@ export function readCounterPoints(records: NetworkRecord[]): CounterPoint[] {
       outRate: isCounter(row.net_out) ? row.net_out : -1,
     });
   }
-  return Array.from(points.values()).sort((a, b) => a.at - b.at);
+  const sorted = Array.from(points.values()).sort((a, b) => a.at - b.at);
+  // Komari 1.6.2 reports today's unfinished bucket (the newest) with both totals at 0.
+  // That is missing data, not a reset: using it would count the lifetime counter again.
+  // A 0/0 point followed by real counters is a reinstalled agent and stays.
+  while (sorted.length && sorted[sorted.length - 1].down === 0 && sorted[sorted.length - 1].up === 0) sorted.pop();
+  return sorted;
 }
 
 function counterIncrease(before: number, after: number): number {

@@ -163,6 +163,8 @@ export class StorageManager {
   public recordSample(nodeId: string, currentIn: unknown, currentOut: unknown, now: Date = new Date(), tzOffsetHours: number = 8, inRate?: number, outRate?: number) {
     if (!nodeId || typeof currentIn !== "number" || typeof currentOut !== "number") return;
     if (!Number.isFinite(currentIn) || !Number.isFinite(currentOut) || currentIn < 0 || currentOut < 0) return;
+    // Both totals at 0 means the node has no counter yet, not that it reset.
+    if (currentIn === 0 && currentOut === 0) return;
     const last = this.getLastSample(nodeId);
     this.lastKnownCounters[nodeId] = {
       in: currentIn,
